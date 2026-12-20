@@ -11,8 +11,8 @@ use sermocino_core::twitch::account::{
     Account, AppCredentials, SavedToken, delete_token, load_app, load_token, save_app, save_token,
 };
 use sermocino_core::twitch::signin::{self, SignInError, check_not_same};
+use tauri::ipc::Channel;
 use tauri::{AppHandle, State};
-use tauri_plugin_opener::OpenerExt;
 use tokio_util::sync::CancellationToken;
 
 use crate::bot::{refresh_setup, stop_in};
@@ -97,13 +97,17 @@ fn tolerate_damage<T>(
     }
 }
 
-/// Signs in `account` in the browser and saves its tokens under the current
-/// profile. A sign-in already in progress is stopped first.
+/// Signs in `account` and saves its tokens under the current profile. The
+/// link to Twitch's sign-in page goes to the window through `link`, once the
+/// callback server listens, for the owner to copy into the browser where that
+/// account is signed in; no browser is opened. A sign-in already in progress
+/// is stopped first.
 #[tauri::command]
 pub async fn sign_in(
     app: AppHandle,
     state: State<'_, AppState>,
     account: Account,
+    link: Channel<String>,
 ) -> Result<SignedInDto, String> {
     let profile = *lock(&state.profile);
     let secrets = state.secrets.as_ref();
@@ -124,16 +128,13 @@ pub async fn sign_in(
         return Err(SignInError::Cancelled.to_string());
     }
 
-    let opener = app.opener();
     let token = signin::sign_in(
         &credentials,
         account,
         &state.http,
-        |url| {
-            opener
-                .open_url(url.as_str(), None::<&str>)
-                .map_err(|err| err.to_string())
-        },
+        // The link holds the CSRF state: it goes to this attempt's window
+        // only, and is never logged.
+        |url| link.send(url.to_string()).map_err(|err| err.to_string()),
         cancel,
     )
     .await

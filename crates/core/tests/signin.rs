@@ -199,3 +199,13 @@ fn refresh_happens_in_the_last_five_minutes() {
     assert!(needs_refresh(Duration::from_secs(299)));
     assert!(!needs_refresh(Duration::from_secs(300)));
 }
+
+#[test]
+fn a_link_that_cannot_reach_the_window_says_what_to_do() {
+    let err = SignInError::Link("the window is closed".to_owned());
+
+    assert_eq!(
+        err.to_string(),
+        "couldn't pass the sign-in link to the window (the window is closed). Open the window again from the tray icon, then try again"
+    );
+}

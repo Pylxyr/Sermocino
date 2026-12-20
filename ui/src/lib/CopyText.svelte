@@ -1,16 +1,28 @@
 <script lang="ts">
-  // A value to paste somewhere else, in a code box with a Copy button. If the
-  // clipboard isn't available, the box stays selectable and says so.
+  // A value to paste somewhere else, with a Copy button. The value shows in a
+  // code box, or, for a long one like a link, only if the clipboard isn't
+  // available, so it can still be selected.
   let {
     value,
     name,
+    label,
+    showValue = true,
   }: {
     value: string;
     /** What the value is, for the button's accessible name: "the redirect URL". */
     name: string;
+    /** The button's text when it names the value itself; then it is also its name. */
+    label?: string;
+    showValue?: boolean;
   } = $props();
 
   let outcome = $state<"copied" | "failed" | null>(null);
+  let button = $state<HTMLButtonElement>();
+
+  /** Puts focus on the Copy button. */
+  export function focus() {
+    button?.focus();
+  }
 
   async function copy() {
     try {
@@ -23,8 +35,16 @@
 </script>
 
 <div class="copy-text">
-  <code class="copy-value">{value}</code>
-  <button type="button" class="button" aria-label="Copy {name}" onclick={copy}>Copy</button>
+  {#if showValue || outcome === "failed"}
+    <code class="copy-value">{value}</code>
+  {/if}
+  <button
+    bind:this={button}
+    type="button"
+    class="button"
+    aria-label={label ? undefined : `Copy ${name}`}
+    onclick={copy}>{label ?? "Copy"}</button
+  >
   <span class="copy-note" role="status">
     {#if outcome === "copied"}
       Copied

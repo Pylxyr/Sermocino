@@ -1,7 +1,7 @@
 // Typed wrappers around the Tauri commands in src-tauri/src/commands.rs,
 // setup.rs and bot.rs, and the events they send.
 
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
 export type Profile = "real" | "test";
@@ -88,14 +88,17 @@ export function saveAppCredentials(clientId: string, clientSecret: string): Prom
 }
 
 /**
- * Signs in `account` under the current profile: Twitch's page opens in the
- * browser, and this resolves once the browser comes back. Rejects with what to
- * do when the sign-in is cancelled, times out after 5 minutes, or uses the
- * Twitch account already signed in as the other account. Starting another
- * sign-in stops this one.
+ * Signs in `account` under the current profile. No browser opens: `onLink`
+ * gets the link to Twitch's sign-in page, for the owner to copy into the
+ * browser where that account is signed in, and this resolves once the browser
+ * comes back. Rejects with what to do when the sign-in is cancelled, times out
+ * after 5 minutes, or uses the Twitch account already signed in as the other
+ * account. Starting another sign-in stops this one.
  */
-export function signIn(account: Account): Promise<SignedIn> {
-  return invoke<SignedIn>("sign_in", { account });
+export function signIn(account: Account, onLink: (url: string) => void): Promise<SignedIn> {
+  const link = new Channel<string>();
+  link.onmessage = onLink;
+  return invoke<SignedIn>("sign_in", { account, link });
 }
 
 /** Stops the sign-in in progress; its `signIn` call rejects. */
