@@ -44,6 +44,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::get_status,
             commands::open_data_folder,
+            commands::recover_database,
         ])
         .build(tauri::generate_context!());
     match built {

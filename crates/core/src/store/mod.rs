@@ -1,6 +1,10 @@
-//! The SQLite database: opening, creating and migrating it.
+//! The SQLite database: opening, creating and migrating it, and setting aside
+//! one that won't open.
 
 mod migrate;
+mod recovery;
+
+pub use recovery::{StrandedFile, and_list, set_aside};
 
 use std::io;
 use std::path::Path;
@@ -22,6 +26,17 @@ pub enum StoreError {
         "this database was made by a different version of Sermocino (schema {found}), so it can't be opened"
     )]
     WrongVersion { found: i32 },
+    /// Setting a database aside failed part-way, and some files that had
+    /// already moved couldn't be moved back.
+    #[error(
+        "{cause}, and {} couldn't be moved back",
+        and_list(.stranded.iter().map(|f| f.now.display()))
+    )]
+    NotPutBack {
+        #[source]
+        cause: io::Error,
+        stranded: Vec<StrandedFile>,
+    },
 }
 
 /// Counts shown on the status window.

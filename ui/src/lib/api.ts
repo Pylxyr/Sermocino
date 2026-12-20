@@ -18,6 +18,8 @@ export interface Status {
   dataDir: string;
   dbPath: string;
   logsDir: string;
+  /** Where a database that won't open is moved to. */
+  backupsDir: string;
   /** `null` while the database is not open. */
   stats: DbStats | null;
   /** Why there are no stats, in plain language. */
@@ -30,6 +32,14 @@ export function getStatus(): Promise<Status> {
 
 export function openDataFolder(): Promise<void> {
   return invoke<void>("open_data_folder");
+}
+
+/**
+ * Moves a database that won't open into the backups folder and starts a fresh
+ * one. Resolves to the moved file's new path.
+ */
+export function recoverDatabase(): Promise<string> {
+  return invoke<string>("recover_database");
 }
 
 /**

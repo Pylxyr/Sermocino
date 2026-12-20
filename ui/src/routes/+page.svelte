@@ -61,7 +61,7 @@
   {/if}</div>
 
   {#if !loadError}
-    <StatusCard {status} />
+    <StatusCard {status} onreload={load} />
   {/if}
 </main>
 
