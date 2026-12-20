@@ -1,14 +1,16 @@
 mod commands;
+mod setup;
 mod startup_error;
 mod state;
 mod tray;
 
 use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use sermocino_core::logging::init_logging;
 use sermocino_core::paths::AppPaths;
 use sermocino_core::profile::read_active;
+use sermocino_core::secrets::CredentialManager;
 use sermocino_core::store::Store;
 use tauri::{AppHandle, Manager, RunEvent, WindowEvent};
 
@@ -46,6 +48,8 @@ pub fn run() {
             commands::open_data_folder,
             commands::recover_database,
             commands::switch_profile,
+            setup::get_setup,
+            setup::save_app_credentials,
         ])
         .build(tauri::generate_context!());
     match built {
@@ -116,6 +120,7 @@ fn start(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
         profile: Mutex::new(profile),
         store: Mutex::new(store),
         open_error: Mutex::new(open_error),
+        secrets: Arc::new(CredentialManager),
     });
     tray::create(app, profile, stats.as_ref())?;
     Ok(())

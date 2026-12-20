@@ -1,10 +1,11 @@
 //! What the running app holds on to: its paths, profile, open database and
 //! log writer.
 
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use sermocino_core::logging::LogGuard;
 use sermocino_core::paths::{AppPaths, Profile};
+use sermocino_core::secrets::SecretStore;
 use sermocino_core::store::Store;
 
 /// Lock order: `profile`, then `store`, then `open_error`. A command that
@@ -18,6 +19,8 @@ pub struct AppState {
     pub store: Mutex<Option<Store>>,
     /// Why the database could not be opened, in plain language.
     pub open_error: Mutex<Option<String>>,
+    /// Where the Twitch app credentials and sign-ins are kept.
+    pub secrets: Arc<dyn SecretStore>,
 }
 
 /// Keeps the background log writer alive until the app exits.
