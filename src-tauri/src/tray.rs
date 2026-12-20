@@ -1,5 +1,6 @@
 //! The tray icon: tooltip, menu and left-click.
 
+use sermocino_core::paths::Profile;
 use sermocino_core::store::DbStats;
 use tauri::AppHandle;
 use tauri::menu::{MenuBuilder, MenuItem};
@@ -47,6 +48,18 @@ pub fn create(app: &AppHandle, stats: Option<&DbStats>) -> tauri::Result<()> {
     }
     tray.build(app)?;
     Ok(())
+}
+
+/// Updates the tooltip after the database changes. The profile is not shown
+/// yet; it is taken now so every caller already passes the one in use.
+pub fn refresh(app: &AppHandle, _profile: Profile, stats: Option<&DbStats>) {
+    let Some(tray) = app.tray_by_id(TRAY_ID) else {
+        tracing::warn!("no tray icon to update");
+        return;
+    };
+    if let Err(err) = tray.set_tooltip(Some(tooltip_text(stats))) {
+        tracing::warn!(%err, "could not update the tray tooltip");
+    }
 }
 
 fn tooltip_text(stats: Option<&DbStats>) -> String {
