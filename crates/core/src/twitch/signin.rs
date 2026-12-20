@@ -1,9 +1,10 @@
-//! Signing in a Twitch account: Twitch's page opens in the browser, and the
-//! browser comes back to a small server on `127.0.0.1` with a one-time code
-//! that is exchanged for the account's tokens.
+//! Signing in a Twitch account: the owner opens the link to Twitch's page in
+//! the browser of their choice, and the browser comes back to a small server
+//! on `127.0.0.1` with a one-time code that is exchanged for the account's
+//! tokens.
 //!
-//! The code, the CSRF state and the tokens are never logged, never put in an
-//! error and never shown by `Debug`.
+//! The link (it holds the CSRF state), the code and the tokens are never
+//! logged, never put in an error and never shown by `Debug`.
 
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
@@ -59,8 +60,10 @@ pub enum SignInError {
     TimedOut,
     #[error("the sign-in was stopped in Sermocino. Start it again when you're ready")]
     Cancelled,
-    #[error("couldn't open the browser ({0}). Set a default browser in Windows, then try again")]
-    Browser(String),
+    #[error(
+        "couldn't pass the sign-in link to the window ({0}). Open the window again from the tray icon, then try again"
+    )]
+    Link(String),
     #[error("Twitch didn't accept the sign-in ({0}). Check the client ID and secret")]
     Exchange(String),
     #[error(
@@ -236,14 +239,15 @@ pub fn check_not_same(
     }
 }
 
-/// Signs in `account`: opens Twitch's page with `open_browser`, waits for the
-/// browser to come back, and exchanges the code for the account's tokens.
-/// The callback server listens before the browser opens.
+/// Signs in `account`: hands the link to Twitch's page to `hand_over`, for
+/// the owner to open in a browser, waits for the browser to come back, and
+/// exchanges the code for the account's tokens. The callback server listens
+/// before the link is handed over.
 pub async fn sign_in(
     app: &AppCredentials,
     account: Account,
     http: &reqwest::Client,
-    open_browser: impl FnOnce(&Url) -> Result<(), String>,
+    hand_over: impl FnOnce(&Url) -> Result<(), String>,
     cancel: CancellationToken,
 ) -> Result<SavedToken, SignInError> {
     let redirect = Url::parse(REDIRECT_URL).expect("REDIRECT_URL is a valid URL");
@@ -258,7 +262,7 @@ pub async fn sign_in(
     let (url, csrf) = builder.generate_url();
 
     let server = CallbackServer::bind(CALLBACK_ADDR).await?;
-    open_browser(&url).map_err(SignInError::Browser)?;
+    hand_over(&url).map_err(SignInError::Link)?;
     tracing::info!(account = account.label(), "waiting for the Twitch sign-in");
     let code = server
         .wait(csrf.secret(), SIGN_IN_TIMEOUT, cancel.clone())
