@@ -1,7 +1,8 @@
 //! Everything Twitch: the saved accounts, the permissions they need, signing
-//! them in and keeping their tokens fresh.
+//! them in, keeping their tokens fresh and reading events over EventSub.
 
 pub mod account;
+pub mod eventsub;
 pub mod scopes;
 pub mod signin;
 pub mod tokens;
