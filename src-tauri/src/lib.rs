@@ -3,17 +3,17 @@ mod startup_error;
 mod state;
 mod tray;
 
-use std::env;
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
 use sermocino_core::logging::init_logging;
 use sermocino_core::paths::AppPaths;
+use sermocino_core::profile::read_active;
 use sermocino_core::store::Store;
 use tauri::{AppHandle, Manager, RunEvent, WindowEvent};
 
 use crate::startup_error::{failure_text, show};
-use crate::state::{AppState, LogGuardSlot, PROFILE_ENV, lock, profile_from, profile_name};
+use crate::state::{AppState, LogGuardSlot, lock};
 
 const MAIN_WINDOW: &str = "main";
 
@@ -45,6 +45,7 @@ pub fn run() {
             commands::get_status,
             commands::open_data_folder,
             commands::recover_database,
+            commands::switch_profile,
         ])
         .build(tauri::generate_context!());
     match built {
@@ -78,17 +79,18 @@ fn startup_reason(err: &tauri::Error) -> String {
 /// A database that won't open is reported in the window, not fatal.
 fn start(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     let paths = AppPaths::from_env()?;
-    let profile = profile_from(env::var_os(PROFILE_ENV).as_deref());
     let guard = init_logging(&paths.logs_dir)?;
     // Only the first call can set it, and `start` runs once.
     let _ = LOGS_DIR.set(paths.logs_dir.clone());
     paths.ensure_dirs()?;
     app.manage(LogGuardSlot(Mutex::new(Some(guard))));
 
+    // After logging starts, so an unreadable choice is logged.
+    let profile = read_active(&paths);
     let db_path = paths.db_path(profile);
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
-        profile = profile_name(profile),
+        profile = profile.name(),
         db = %db_path.display(),
         "starting"
     );
@@ -111,11 +113,11 @@ fn start(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
 
     app.manage(AppState {
         paths,
-        profile,
+        profile: Mutex::new(profile),
         store: Mutex::new(store),
         open_error: Mutex::new(open_error),
     });
-    tray::create(app, stats.as_ref())?;
+    tray::create(app, profile, stats.as_ref())?;
     Ok(())
 }
 

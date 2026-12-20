@@ -1,12 +1,35 @@
 <script lang="ts">
   // The status window: the profile and the database at a glance.
-  import { onMount } from "svelte";
-  import { getStatus, reasonOf, type Status } from "#lib/api.ts";
+  import { onMount, tick } from "svelte";
+  import { getStatus, reasonOf, switchProfile, type Profile, type Status } from "#lib/api.ts";
   import CopyDetails from "#lib/CopyDetails.svelte";
+  import ProfileSwitch from "#lib/ProfileSwitch.svelte";
   import StatusCard from "#lib/StatusCard.svelte";
 
   let status = $state<Status | null>(null);
   let loadError = $state<string | null>(null);
+
+  const profileNames: Record<Profile, string> = { real: "Real", test: "Test" };
+
+  /** The profile being switched to, while the switch runs. */
+  let switching = $state<Profile | null>(null);
+  /** A switch that failed: where to, and why. */
+  let switchError = $state<{ to: Profile; reason: string } | null>(null);
+  /** Announced politely once a switch is done. */
+  let switched = $state("");
+  let profileSwitch: ProfileSwitch;
+
+  const switchDetails = $derived(
+    switchError && status
+      ? [
+          `Sermocino could not switch to the ${switchError.to} profile.`,
+          `Reason: ${switchError.reason}`,
+          `Still using: the ${status.profile} profile`,
+          `Data folder: ${status.dataDir}`,
+          `Log folder: ${status.logsDir}`,
+        ].join("\n")
+      : "",
+  );
 
   let destroyed = false;
 
@@ -19,6 +42,33 @@
     } catch (err) {
       if (destroyed) return;
       loadError = reasonOf(err);
+    }
+  }
+
+  async function switchTo(to: Profile) {
+    if (switching || !status || to === status.profile) return;
+    // The notice's Try again button goes away on success; focus then moves to the switch.
+    let refocus = Boolean(document.activeElement?.closest(".switch-error"));
+    switching = to;
+    switched = "";
+    try {
+      const next = await switchProfile(to);
+      if (destroyed) return;
+      status = next;
+      switchError = null;
+      switched = `Switched to the ${profileNames[to]} profile.`;
+    } catch (err) {
+      if (destroyed) return;
+      switchError = { to, reason: reasonOf(err) };
+      // Shows what is actually in use now.
+      await load();
+      // The option chosen is unchecked again, so focus goes back to the checked one.
+      refocus = Boolean(document.activeElement?.closest("[role=radiogroup]"));
+    }
+    switching = null;
+    if (refocus) {
+      await tick();
+      profileSwitch.focus();
     }
   }
 
@@ -40,11 +90,15 @@
       <h1>Sermocino</h1>
       <p class="lede">Closing this window keeps Sermocino running in the tray. Quit it from the tray icon.</p>
     </div>
-    <span class={["badge", { test: status?.profile === "test", pending: !status }]}>
-      <span class="visually-hidden">Profile:</span>
-      {status?.profile === "test" ? "Test" : "Real"}
-    </span>
+    <ProfileSwitch
+      bind:this={profileSwitch}
+      profile={switching ?? status?.profile ?? null}
+      busy={switching !== null}
+      onswitch={switchTo}
+    />
   </header>
+
+  <p class="visually-hidden" role="status">{switched}</p>
 
   <!-- Exists before any error, so its arrival is announced. -->
   <div class="alert-slot" role="alert">{#if loadError}
@@ -58,10 +112,32 @@
         </span>
       </div>
     </section>
+  {:else if switchError}
+    <section class="card switch-error" aria-labelledby="switch-error-title">
+      <div class="notice failure message">
+        <h2 id="switch-error-title" class="notice-title card-title">The profile didn't change</h2>
+        <p class="prose">{switchError.reason}</p>
+        {#if status}
+          <p class="prose secondary">
+            Sermocino is still using the {profileNames[status.profile]} profile. If this keeps happening, the log in
+            <code>{status.logsDir}</code> has the details.
+          </p>
+        {/if}
+        <span class="actions">
+          <button type="button" class="button" onclick={() => switchError && switchTo(switchError.to)}>
+            {switching ? "Switching…" : "Try again"}
+          </button>
+          <CopyDetails details={switchDetails} />
+        </span>
+      </div>
+    </section>
   {/if}</div>
 
   {#if !loadError}
-    <StatusCard {status} onreload={load} />
+    <!-- A fresh card per profile, so nothing from the other profile's database lingers. -->
+    {#key status?.profile}
+      <StatusCard status={switching ? null : status} onreload={load} />
+    {/key}
   {/if}
 </main>
 
@@ -109,26 +185,13 @@
     color: var(--mute);
   }
 
-  .badge {
-    flex: none;
-    padding: var(--space-1) var(--space-3);
-    border: 1px solid var(--line-strong);
-    border-radius: 999px;
-    background: var(--surface-2);
+  .prose {
+    max-width: var(--prose-max);
+  }
+
+  .secondary {
     font-size: var(--text-secondary);
-    font-weight: var(--weight-medium);
-    line-height: var(--leading-tight);
-  }
-
-  .badge.test {
-    border-color: var(--test-profile);
-    background: color-mix(in srgb, var(--test-profile) 14%, transparent);
-    color: var(--test-profile);
-  }
-
-  /* Holds the badge's place until the profile is known. */
-  .badge.pending {
-    visibility: hidden;
+    color: var(--mute);
   }
 
   .actions {
@@ -141,6 +204,11 @@
   @media (max-width: 767.98px) {
     .page {
       padding: var(--space-8) var(--space-4);
+    }
+
+    /* The switch goes under the title rather than squeezing the lede. */
+    .masthead {
+      flex-direction: column;
     }
   }
 </style>

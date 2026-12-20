@@ -9,14 +9,9 @@ use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 
-const APP_DIR: &str = "Sermocino";
+pub use crate::profile::Profile;
 
-/// Which database file a run uses.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Profile {
-    Real,
-    Test,
-}
+const APP_DIR: &str = "Sermocino";
 
 #[derive(Debug, Error)]
 pub enum PathsError {
@@ -58,6 +53,11 @@ impl AppPaths {
             Profile::Test => "sermocino-test.db",
         };
         self.data_dir.join(file)
+    }
+
+    /// Remembers which profile was chosen last (`active-profile`).
+    pub fn profile_file(&self) -> PathBuf {
+        self.data_dir.join("active-profile")
     }
 
     pub fn sounds_dir(&self) -> PathBuf {

@@ -43,6 +43,15 @@ export function recoverDatabase(): Promise<string> {
 }
 
 /**
+ * Switches to `profile`: Sermocino closes the current database, opens that
+ * profile's own and remembers the choice for the next start. Resolves to the
+ * new status; a database that won't open is reported there, not rejected.
+ */
+export function switchProfile(profile: Profile): Promise<Status> {
+  return invoke<Status>("switch_profile", { profile });
+}
+
+/**
  * A rejected command's reason, as a sentence to show. Commands reject with
  * plain-language text that starts in lower case and has no full stop.
  */
