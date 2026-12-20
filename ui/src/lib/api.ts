@@ -123,6 +123,11 @@ export type BotState =
    */
   | { kind: "failed"; reason: string; signInAgain: Account | null };
 
+/** Starting, connected or reconnecting: there is a bot to stop. */
+export function isRunning(state: BotState | null): boolean {
+  return state?.kind === "starting" || state?.kind === "connected" || state?.kind === "reconnecting";
+}
+
 /**
  * Starts the bot for the current profile; does nothing while it runs. How it
  * goes arrives as `bot-state` events, ending in `failed` if it can't run.
