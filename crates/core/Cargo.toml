@@ -9,6 +9,8 @@ publish = false
 name = "sermocino_core"
 
 [dependencies]
+rusqlite = { version = "0.44.0", features = ["bundled", "fallible_uint"] }
+serde = { version = "1.0.230", features = ["derive"] }
 thiserror = "2.0.21"
 tracing = "0.1.45"
 tracing-appender = "0.2.6"
