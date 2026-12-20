@@ -1,17 +1,18 @@
 //! Tauri commands the status window calls.
 
 use serde::Serialize;
+use sermocino_core::profile::{Profile, write_active};
 use sermocino_core::store::{DbStats, Store, StoreError, and_list, set_aside};
 use tauri::{AppHandle, State};
 use tauri_plugin_opener::OpenerExt;
 
-use crate::state::{AppState, lock, profile_name};
+use crate::state::{AppState, lock};
 use crate::tray;
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StatusDto {
-    profile: &'static str,
+    profile: Profile,
     data_dir: String,
     db_path: String,
     logs_dir: String,
@@ -22,7 +23,15 @@ pub struct StatusDto {
 
 #[tauri::command]
 pub fn get_status(state: State<'_, AppState>) -> StatusDto {
-    let (stats, error) = match lock(&state.store).as_ref() {
+    let profile = lock(&state.profile);
+    let store = lock(&state.store);
+    status_of(&state, *profile, store.as_ref())
+}
+
+/// The status of `profile` with `store` open (or not). The caller holds the
+/// profile and store locks, so both belong together.
+fn status_of(state: &AppState, profile: Profile, store: Option<&Store>) -> StatusDto {
+    let (stats, error) = match store {
         Some(store) => match store.stats() {
             Ok(stats) => (Some(stats), None),
             Err(err) => (None, Some(err.to_string())),
@@ -30,9 +39,9 @@ pub fn get_status(state: State<'_, AppState>) -> StatusDto {
         None => (None, lock(&state.open_error).clone()),
     };
     StatusDto {
-        profile: profile_name(state.profile),
+        profile,
         data_dir: state.paths.data_dir.display().to_string(),
-        db_path: state.paths.db_path(state.profile).display().to_string(),
+        db_path: state.paths.db_path(profile).display().to_string(),
         logs_dir: state.paths.logs_dir.display().to_string(),
         backups_dir: state.paths.backups_dir().display().to_string(),
         stats,
@@ -57,13 +66,15 @@ pub fn open_data_folder(app: AppHandle, state: State<'_, AppState>) -> Result<()
 /// file's new path.
 #[tauri::command]
 pub fn recover_database(app: AppHandle, state: State<'_, AppState>) -> Result<String, String> {
-    // Held throughout, so nothing else can open the database meanwhile.
+    // Held throughout, so the profile can't switch and nothing else can open
+    // the database meanwhile.
+    let profile = lock(&state.profile);
     let mut store = lock(&state.store);
     if store.is_some() {
         return Err("the database is open, so there's nothing to recover".to_owned());
     }
 
-    let db_path = state.paths.db_path(state.profile);
+    let db_path = state.paths.db_path(*profile);
     let stamp = jiff::ZonedDateTime::now()
         .strftime("%Y%m%d-%H%M%S")
         .to_string();
@@ -92,8 +103,56 @@ pub fn recover_database(app: AppHandle, state: State<'_, AppState>) -> Result<St
     *store = Some(fresh);
     *lock(&state.open_error) = None;
     drop(store);
-    tray::refresh(&app, state.profile, stats.as_ref());
+    tray::refresh(&app, *profile, stats.as_ref());
     Ok(moved.display().to_string())
+}
+
+/// Switches to `profile`: remembers it for the next start, closes the current
+/// database and opens that profile's own. A database that won't open is
+/// reported in the status, as at startup; the switch still happens.
+#[tauri::command]
+pub fn switch_profile(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    profile: Profile,
+) -> Result<StatusDto, String> {
+    let mut current = lock(&state.profile);
+    let mut store = lock(&state.store);
+    if *current == profile {
+        return Ok(status_of(&state, profile, store.as_ref()));
+    }
+
+    // Saved first: if it fails, nothing has changed yet.
+    write_active(&state.paths, profile).map_err(|err| {
+        tracing::error!(profile = profile.name(), %err, "could not save the profile choice");
+        format!("couldn't switch to the {} profile: {err}", profile.name())
+    })?;
+    // Closed before the other database opens, so the two are never open at once.
+    drop(store.take());
+
+    let db_path = state.paths.db_path(profile);
+    let (opened, open_error) = match Store::open(&db_path) {
+        Ok(opened) => (Some(opened), None),
+        Err(err) => {
+            tracing::error!(db = %db_path.display(), %err, "could not open the database");
+            (None, Some(err.to_string()))
+        }
+    };
+    *store = opened;
+    *lock(&state.open_error) = open_error;
+    tracing::info!(
+        from = current.name(),
+        to = profile.name(),
+        db = %db_path.display(),
+        "switched profile"
+    );
+    *current = profile;
+
+    let status = status_of(&state, profile, store.as_ref());
+    drop(store);
+    drop(current);
+    tray::refresh(&app, profile, status.stats.as_ref());
+    Ok(status)
 }
 
 /// Why setting the database aside failed. When files were left in the backups

@@ -14,7 +14,7 @@ const START_BOT_ID: &str = "start_bot";
 const QUIT_ID: &str = "quit";
 
 /// Builds the tray icon. `stats` is `None` when the database is not loaded.
-pub fn create(app: &AppHandle, stats: Option<&DbStats>) -> tauri::Result<()> {
+pub fn create(app: &AppHandle, profile: Profile, stats: Option<&DbStats>) -> tauri::Result<()> {
     let open = MenuItem::with_id(app, OPEN_ID, "Open Sermocino", true, None::<&str>)?;
     let start_bot = MenuItem::with_id(app, START_BOT_ID, "Start bot", false, None::<&str>)?;
     let quit = MenuItem::with_id(app, QUIT_ID, "Quit", true, None::<&str>)?;
@@ -25,7 +25,7 @@ pub fn create(app: &AppHandle, stats: Option<&DbStats>) -> tauri::Result<()> {
         .build()?;
 
     let mut tray = TrayIconBuilder::with_id(TRAY_ID)
-        .tooltip(tooltip_text(stats))
+        .tooltip(tooltip_text(profile, stats))
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id().as_ref() {
@@ -50,23 +50,27 @@ pub fn create(app: &AppHandle, stats: Option<&DbStats>) -> tauri::Result<()> {
     Ok(())
 }
 
-/// Updates the tooltip after the database changes. The profile is not shown
-/// yet; it is taken now so every caller already passes the one in use.
-pub fn refresh(app: &AppHandle, _profile: Profile, stats: Option<&DbStats>) {
+/// Updates the tooltip after the database or the profile changes.
+pub fn refresh(app: &AppHandle, profile: Profile, stats: Option<&DbStats>) {
     let Some(tray) = app.tray_by_id(TRAY_ID) else {
         tracing::warn!("no tray icon to update");
         return;
     };
-    if let Err(err) = tray.set_tooltip(Some(tooltip_text(stats))) {
+    if let Err(err) = tray.set_tooltip(Some(tooltip_text(profile, stats))) {
         tracing::warn!(%err, "could not update the tray tooltip");
     }
 }
 
-fn tooltip_text(stats: Option<&DbStats>) -> String {
+/// "Sermocino — 2 viewers", with "(Test)" after the name in the test profile.
+fn tooltip_text(profile: Profile, stats: Option<&DbStats>) -> String {
+    let name = match profile {
+        Profile::Real => "Sermocino",
+        Profile::Test => "Sermocino (Test)",
+    };
     match stats {
-        Some(DbStats { viewers: 1, .. }) => "Sermocino — 1 viewer".to_owned(),
-        Some(stats) => format!("Sermocino — {} viewers", stats.viewers),
-        None => "Sermocino — database not loaded".to_owned(),
+        Some(DbStats { viewers: 1, .. }) => format!("{name} — 1 viewer"),
+        Some(stats) => format!("{name} — {} viewers", stats.viewers),
+        None => format!("{name} — database not loaded"),
     }
 }
 
@@ -74,17 +78,37 @@ fn tooltip_text(stats: Option<&DbStats>) -> String {
 mod tests {
     use super::*;
 
-    #[test]
-    fn tooltip_shows_the_viewer_count_or_that_the_database_is_missing() {
-        let with = |viewers| DbStats {
+    fn with(viewers: u64) -> DbStats {
+        DbStats {
             viewers,
             total_points: 0,
             timers: 0,
             schema_version: 1,
-        };
-        assert_eq!(tooltip_text(Some(&with(0))), "Sermocino — 0 viewers");
-        assert_eq!(tooltip_text(Some(&with(1))), "Sermocino — 1 viewer");
-        assert_eq!(tooltip_text(Some(&with(2))), "Sermocino — 2 viewers");
-        assert_eq!(tooltip_text(None), "Sermocino — database not loaded");
+        }
+    }
+
+    #[test]
+    fn tooltip_shows_the_viewer_count_or_that_the_database_is_missing() {
+        let real = Profile::Real;
+        assert_eq!(tooltip_text(real, Some(&with(0))), "Sermocino — 0 viewers");
+        assert_eq!(tooltip_text(real, Some(&with(1))), "Sermocino — 1 viewer");
+        assert_eq!(tooltip_text(real, Some(&with(2))), "Sermocino — 2 viewers");
+        assert_eq!(tooltip_text(real, None), "Sermocino — database not loaded");
+    }
+
+    #[test]
+    fn tooltip_names_the_test_profile() {
+        assert_eq!(
+            tooltip_text(Profile::Test, Some(&with(2))),
+            "Sermocino (Test) — 2 viewers"
+        );
+        assert_eq!(
+            tooltip_text(Profile::Test, None),
+            "Sermocino (Test) — database not loaded"
+        );
+        assert_eq!(
+            tooltip_text(Profile::Real, Some(&with(2))),
+            "Sermocino — 2 viewers"
+        );
     }
 }
