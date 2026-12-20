@@ -6,6 +6,7 @@ mod tray;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 use sermocino_core::logging::init_logging;
 use sermocino_core::paths::AppPaths;
@@ -50,6 +51,9 @@ pub fn run() {
             commands::switch_profile,
             setup::get_setup,
             setup::save_app_credentials,
+            setup::sign_in,
+            setup::cancel_sign_in,
+            setup::sign_out,
         ])
         .build(tauri::generate_context!());
     match built {
@@ -115,12 +119,21 @@ fn start(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
         tracing::info!(?stats, "opened the database");
     }
 
+    // As Twitch's OAuth library advises: never follow a redirect. A Twitch
+    // that doesn't answer is given up on, rather than waited for forever.
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(30))
+        .build()?;
     app.manage(AppState {
         paths,
         profile: Mutex::new(profile),
         store: Mutex::new(store),
         open_error: Mutex::new(open_error),
         secrets: Arc::new(CredentialManager),
+        http,
+        sign_in: Mutex::new(None),
+        sign_in_running: tauri::async_runtime::Mutex::new(()),
     });
     tray::create(app, profile, stats.as_ref())?;
     Ok(())

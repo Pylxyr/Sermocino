@@ -18,6 +18,8 @@ tauri-plugin-single-instance = "2.5.5"
 tracing = "0.1.45"
 windows = { version = "0.101.0", features = ["Win32_UI_WindowsAndMessaging"] }
 jiff = "1.1.1"
+reqwest = "0.13.5"
+tokio-util = "0.7.20"
 
 [build-dependencies]
 tauri-build = "2.8.1"

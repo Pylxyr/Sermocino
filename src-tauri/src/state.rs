@@ -7,10 +7,12 @@ use sermocino_core::logging::LogGuard;
 use sermocino_core::paths::{AppPaths, Profile};
 use sermocino_core::secrets::SecretStore;
 use sermocino_core::store::Store;
+use tokio_util::sync::CancellationToken;
 
 /// Lock order: `profile`, then `store`, then `open_error`. A command that
 /// reads the profile holds it for as long as it uses the store, so a switch
-/// can't change one without the other.
+/// can't change one without the other. `sign_in` is never held with another
+/// lock, and `sign_in_running` is held for a whole sign-in, outside them all.
 pub struct AppState {
     pub paths: AppPaths,
     /// The profile in use; changed by `switch_profile`.
@@ -21,6 +23,13 @@ pub struct AppState {
     pub open_error: Mutex<Option<String>>,
     /// Where the Twitch app credentials and sign-ins are kept.
     pub secrets: Arc<dyn SecretStore>,
+    /// Talks to Twitch.
+    pub http: reqwest::Client,
+    /// Ends the sign-in in progress, if any.
+    pub sign_in: Mutex<Option<CancellationToken>>,
+    /// Held while a sign-in runs, so the next one waits until the callback
+    /// port is free again.
+    pub sign_in_running: tauri::async_runtime::Mutex<()>,
 }
 
 /// Keeps the background log writer alive until the app exits.

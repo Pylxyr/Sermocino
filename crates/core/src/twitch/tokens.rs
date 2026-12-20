@@ -1,0 +1,231 @@
+//! Keeps one account's Twitch token fresh: refreshed shortly before it
+//! expires and after Twitch refuses it, checked hourly as Twitch requires,
+//! and saved again whenever it changes.
+
+use std::fmt;
+use std::sync::Arc;
+use std::time::Duration;
+
+use thiserror::Error;
+use tokio::sync::Mutex;
+use twitch_oauth2::tokens::errors::{RefreshTokenError, RetrieveTokenError, ValidationError};
+use twitch_oauth2::{
+    AccessToken, ClientId, ClientSecret, RefreshToken, RequestParseError, TwitchToken, UserToken,
+};
+
+use super::account::{Account, AppCredentials, load_token, save_token};
+use super::signin::{saved_token, twitch_said};
+use crate::profile::Profile;
+use crate::secrets::{SecretError, SecretStore};
+
+/// A token is refreshed once it has less than this left.
+const REFRESH_MARGIN: Duration = Duration::from_secs(5 * 60);
+
+/// Whether a token with `expires_in` left should be refreshed before use.
+pub fn needs_refresh(expires_in: Duration) -> bool {
+    expires_in < REFRESH_MARGIN
+}
+
+#[derive(Debug, Error)]
+pub enum TokenError {
+    /// Twitch no longer accepts the account's sign-in, or there is none.
+    #[error("Twitch signed out the {}. Sign it in again in Setup", account.label())]
+    SignInAgain { account: Account },
+    /// Twitch couldn't be reached, or answered unexpectedly. The text never
+    /// holds a token.
+    #[error("talking to Twitch failed ({0}). Check the internet connection, then try again")]
+    Network(String),
+    #[error(transparent)]
+    Secrets(#[from] SecretError),
+}
+
+/// One account's live token.
+pub struct TokenKeeper {
+    secrets: Arc<dyn SecretStore>,
+    profile: Profile,
+    account: Account,
+    http: reqwest::Client,
+    token: Mutex<UserToken>,
+    user_id: String,
+    login: String,
+}
+
+/// Leaves the token out.
+impl fmt::Debug for TokenKeeper {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TokenKeeper")
+            .field("profile", &self.profile)
+            .field("account", &self.account)
+            .field("user_id", &self.user_id)
+            .field("login", &self.login)
+            .finish_non_exhaustive()
+    }
+}
+
+impl TokenKeeper {
+    /// Loads the saved sign-in of `account`, checks it with Twitch and
+    /// refreshes it when Twitch no longer accepts it.
+    pub async fn load(
+        secrets: Arc<dyn SecretStore>,
+        profile: Profile,
+        account: Account,
+        app: &AppCredentials,
+        http: reqwest::Client,
+    ) -> Result<Self, TokenError> {
+        let saved = load_token(secrets.as_ref(), profile, account)?
+            .ok_or(TokenError::SignInAgain { account })?;
+        let token = UserToken::from_existing_or_refresh_token(
+            &http,
+            AccessToken::from(saved.access_token.as_str()),
+            RefreshToken::from(saved.refresh_token.as_str()),
+            ClientId::from(app.client_id.as_str()),
+            ClientSecret::from(app.client_secret.as_str()),
+        )
+        .await
+        .map_err(|err| retrieve_error(account, err))?;
+
+        let keeper = Self {
+            user_id: token.user_id.as_str().to_owned(),
+            login: token.login.as_str().to_owned(),
+            secrets,
+            profile,
+            account,
+            http,
+            token: Mutex::new(token),
+        };
+        let token = keeper.token.lock().await;
+        if token.access_token.secret() != saved.access_token {
+            keeper.save(&token)?;
+            tracing::info!(
+                account = account.label(),
+                login = keeper.login,
+                "refreshed the Twitch token"
+            );
+        }
+        drop(token);
+        Ok(keeper)
+    }
+
+    /// The token to use, refreshed first when it is about to expire.
+    pub async fn token(&self) -> Result<UserToken, TokenError> {
+        let mut token = self.token.lock().await;
+        if needs_refresh(token.expires_in()) {
+            self.refresh(&mut token).await?;
+        }
+        Ok(token.clone())
+    }
+
+    /// Refreshes the token now, after Twitch refused it.
+    pub async fn refresh_now(&self) -> Result<(), TokenError> {
+        let mut token = self.token.lock().await;
+        self.refresh(&mut token).await
+    }
+
+    /// Checks the token with Twitch, which asks for this hourly, and
+    /// refreshes it when Twitch no longer accepts it.
+    pub async fn validate(&self) -> Result<(), TokenError> {
+        let mut token = self.token.lock().await;
+        match token.validate_token(&self.http).await {
+            Ok(_) => Ok(()),
+            Err(ValidationError::NotAuthorized) => self.refresh(&mut token).await,
+            Err(err) => Err(validation_error(self.account, err)),
+        }
+    }
+
+    pub fn user_id(&self) -> &str {
+        &self.user_id
+    }
+
+    pub fn login(&self) -> &str {
+        &self.login
+    }
+
+    /// Refreshes a copy, so a failed attempt keeps the refresh token for the
+    /// next one; the new token replaces the old and is saved.
+    async fn refresh(&self, token: &mut UserToken) -> Result<(), TokenError> {
+        let mut fresh = token.clone();
+        fresh
+            .refresh_token(&self.http)
+            .await
+            .map_err(|err| refresh_error(self.account, err))?;
+        *token = fresh;
+        self.save(token)?;
+        tracing::info!(
+            account = self.account.label(),
+            login = self.login,
+            "refreshed the Twitch token"
+        );
+        Ok(())
+    }
+
+    fn save(&self, token: &UserToken) -> Result<(), TokenError> {
+        save_token(
+            self.secrets.as_ref(),
+            self.profile,
+            self.account,
+            &saved_token(token),
+        )
+        .map_err(|err| {
+            tracing::error!(account = self.account.label(), %err, "could not save the refreshed token");
+            TokenError::Secrets(err)
+        })
+    }
+}
+
+/// The text of a request that failed. The request itself is never quoted:
+/// its URL can hold the refresh token and the client secret.
+const NO_ANSWER: &str = "no answer from Twitch";
+
+fn retrieve_error(account: Account, err: RetrieveTokenError<reqwest::Error>) -> TokenError {
+    match err {
+        RetrieveTokenError::ValidationError { error, .. } => validation_error(account, error),
+        RetrieveTokenError::RefreshTokenError { error, .. } => refresh_error(account, error),
+        _ => network(account, "Twitch's answer couldn't be read".to_owned()),
+    }
+}
+
+fn validation_error(account: Account, err: ValidationError<reqwest::Error>) -> TokenError {
+    match err {
+        ValidationError::NotAuthorized | ValidationError::InvalidToken(_) => {
+            signed_out(account, "Twitch no longer accepts the token")
+        }
+        ValidationError::Request(_) => network(account, NO_ANSWER.to_owned()),
+        ValidationError::RequestParseError(parse) => network(account, twitch_said(&parse)),
+        _ => network(account, "Twitch's answer couldn't be read".to_owned()),
+    }
+}
+
+/// A refresh Twitch refuses (a 4xx answer) means the sign-in is over.
+fn refresh_error(account: Account, err: RefreshTokenError<reqwest::Error>) -> TokenError {
+    match err {
+        RefreshTokenError::RequestParseError(RequestParseError::TwitchError(reply))
+            if reply.status.is_client_error() =>
+        {
+            signed_out(account, &reply.message)
+        }
+        RefreshTokenError::NoRefreshToken | RefreshTokenError::NoClientSecretFound => {
+            signed_out(account, "nothing to refresh with")
+        }
+        RefreshTokenError::RequestError(_) => network(account, NO_ANSWER.to_owned()),
+        RefreshTokenError::RequestParseError(parse) => network(account, twitch_said(&parse)),
+        _ => network(account, "Twitch's answer couldn't be read".to_owned()),
+    }
+}
+
+fn signed_out(account: Account, reason: &str) -> TokenError {
+    tracing::warn!(
+        account = account.label(),
+        reason,
+        "Twitch signed the account out"
+    );
+    TokenError::SignInAgain { account }
+}
+
+fn network(account: Account, detail: String) -> TokenError {
+    tracing::warn!(
+        account = account.label(),
+        detail,
+        "could not refresh or check the Twitch token"
+    );
+    TokenError::Network(detail)
+}

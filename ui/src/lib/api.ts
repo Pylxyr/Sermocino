@@ -84,6 +84,27 @@ export function saveAppCredentials(clientId: string, clientSecret: string): Prom
 }
 
 /**
+ * Signs in `account` under the current profile: Twitch's page opens in the
+ * browser, and this resolves once the browser comes back. Rejects with what to
+ * do when the sign-in is cancelled, times out after 5 minutes, or uses the
+ * Twitch account already signed in as the other account. Starting another
+ * sign-in stops this one.
+ */
+export function signIn(account: Account): Promise<SignedIn> {
+  return invoke<SignedIn>("sign_in", { account });
+}
+
+/** Stops the sign-in in progress; its `signIn` call rejects. */
+export function cancelSignIn(): Promise<void> {
+  return invoke<void>("cancel_sign_in");
+}
+
+/** Forgets the sign-in of `account` under the current profile. */
+export function signOut(account: Account): Promise<void> {
+  return invoke<void>("sign_out", { account });
+}
+
+/**
  * A rejected command's reason, as a sentence to show. Commands reject with
  * plain-language text that starts in lower case and has no full stop.
  */
