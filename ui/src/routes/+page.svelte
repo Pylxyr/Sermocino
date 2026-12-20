@@ -1,146 +1,146 @@
 <script lang="ts">
-  import { invoke } from "@tauri-apps/api/core";
+  // The status window: the profile and the database at a glance.
+  import { onMount } from "svelte";
+  import { getStatus, reasonOf, type Status } from "#lib/api.ts";
+  import CopyDetails from "#lib/CopyDetails.svelte";
+  import StatusCard from "#lib/StatusCard.svelte";
 
-  let statusJson = $state("");
+  let status = $state<Status | null>(null);
+  let loadError = $state<string | null>(null);
 
-  async function loadStatus(event: Event) {
-    event.preventDefault();
-    statusJson = JSON.stringify(await invoke("get_status"), null, 2);
+  let destroyed = false;
+
+  async function load() {
+    try {
+      const next = await getStatus();
+      if (destroyed) return;
+      status = next;
+      loadError = null;
+    } catch (err) {
+      if (destroyed) return;
+      loadError = reasonOf(err);
+    }
   }
+
+  onMount(() => {
+    void load();
+    return () => {
+      destroyed = true;
+    };
+  });
 </script>
 
-<main class="container">
-  <h1>Welcome to Tauri + Svelte</h1>
+{#if status?.profile === "test"}
+  <div class="test-edge" aria-hidden="true"></div>
+{/if}
 
-  <div class="row">
-    <a href="https://vite.dev" target="_blank">
-      <img src="/vite.svg" class="logo vite" alt="Vite Logo" />
-    </a>
-    <a href="https://tauri.app" target="_blank">
-      <img src="/tauri.svg" class="logo tauri" alt="Tauri Logo" />
-    </a>
-    <a href="https://svelte.dev" target="_blank">
-      <img src="/svelte.svg" class="logo svelte-kit" alt="SvelteKit Logo" />
-    </a>
-  </div>
-  <p>Click on the Tauri, Vite, and SvelteKit logos to learn more.</p>
+<main class="page">
+  <header class="masthead">
+    <div>
+      <h1>Sermocino</h1>
+      <p class="lede">Closing this window keeps Sermocino running in the tray. Quit it from the tray icon.</p>
+    </div>
+    <span class={["badge", { test: status?.profile === "test", pending: !status }]}>
+      <span class="visually-hidden">Profile:</span>
+      {status?.profile === "test" ? "Test" : "Real"}
+    </span>
+  </header>
 
-  <form class="row" onsubmit={loadStatus}>
-    <button type="submit">Get status</button>
-  </form>
-  <pre>{statusJson}</pre>
+  <!-- Exists before any error, so its arrival is announced. -->
+  <div class="alert-slot" role="alert">{#if loadError}
+    <section class="card" aria-labelledby="load-error-title">
+      <div class="notice failure message">
+        <h2 id="load-error-title" class="notice-title card-title">The status didn't load</h2>
+        <p>The window couldn't reach Sermocino. Reload it to ask again.</p>
+        <span class="actions">
+          <button type="button" class="button" onclick={() => location.reload()}>Reload</button>
+          <CopyDetails details={`The status window could not load its status.\nReason: ${loadError}`} />
+        </span>
+      </div>
+    </section>
+  {/if}</div>
+
+  {#if !loadError}
+    <StatusCard {status} />
+  {/if}
 </main>
 
 <style>
-.logo.vite:hover {
-  filter: drop-shadow(0 0 2em #747bff);
-}
-
-.logo.svelte-kit:hover {
-  filter: drop-shadow(0 0 2em #ff3e00);
-}
-
-:root {
-  font-family: Inter, Avenir, Helvetica, Arial, sans-serif;
-  font-size: 16px;
-  line-height: 24px;
-  font-weight: 400;
-
-  color: #0f0f0f;
-  background-color: #f6f6f6;
-
-  font-synthesis: none;
-  text-rendering: optimizeLegibility;
-  -webkit-font-smoothing: antialiased;
-  -moz-osx-font-smoothing: grayscale;
-  -webkit-text-size-adjust: 100%;
-}
-
-.container {
-  margin: 0;
-  padding-top: 10vh;
-  display: flex;
-  flex-direction: column;
-  justify-content: center;
-  text-align: center;
-}
-
-.logo {
-  height: 6em;
-  padding: 1.5em;
-  will-change: filter;
-  transition: 0.75s;
-}
-
-.logo.tauri:hover {
-  filter: drop-shadow(0 0 2em #24c8db);
-}
-
-.row {
-  display: flex;
-  justify-content: center;
-}
-
-a {
-  font-weight: 500;
-  color: #646cff;
-  text-decoration: inherit;
-}
-
-a:hover {
-  color: #535bf2;
-}
-
-h1 {
-  text-align: center;
-}
-
-button {
-  border-radius: 8px;
-  border: 1px solid transparent;
-  padding: 0.6em 1.2em;
-  font-size: 1em;
-  font-weight: 500;
-  font-family: inherit;
-  color: #0f0f0f;
-  background-color: #ffffff;
-  transition: border-color 0.25s;
-  box-shadow: 0 2px 2px rgba(0, 0, 0, 0.2);
-}
-
-button {
-  cursor: pointer;
-}
-
-button:hover {
-  border-color: #396cd8;
-}
-button:active {
-  border-color: #396cd8;
-  background-color: #e8e8e8;
-}
-
-button {
-  outline: none;
-}
-
-@media (prefers-color-scheme: dark) {
-  :root {
-    color: #f6f6f6;
-    background-color: #2f2f2f;
+  .test-edge {
+    position: fixed;
+    inset: 0 0 auto;
+    height: 4px;
+    background: var(--test-profile);
   }
 
-  a:hover {
-    color: #24c8db;
+  .page {
+    /* A column, not a block, so the masthead's margin adds to the gap below it. */
+    display: flex;
+    flex-direction: column;
+    max-width: var(--page-max);
+    margin-inline: auto;
+    padding: var(--space-8);
   }
 
-  button {
-    color: #ffffff;
-    background-color: #0f0f0f98;
+  /* Margins rather than a grid gap, so the empty alert slot takes no room. */
+  .page > :global(*) + :global(*) {
+    margin-block-start: var(--space-6);
   }
-  button:active {
-    background-color: #0f0f0f69;
-  }
-}
 
+  .page > .alert-slot:empty {
+    margin-block-start: 0;
+  }
+
+  .masthead {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: var(--space-4);
+    margin-block-end: var(--space-2);
+  }
+
+  h1 {
+    font-size: var(--text-h1);
+  }
+
+  .lede {
+    margin-block-start: var(--space-2);
+    max-width: var(--prose-max);
+    color: var(--mute);
+  }
+
+  .badge {
+    flex: none;
+    padding: var(--space-1) var(--space-3);
+    border: 1px solid var(--line-strong);
+    border-radius: 999px;
+    background: var(--surface-2);
+    font-size: var(--text-secondary);
+    font-weight: var(--weight-medium);
+    line-height: var(--leading-tight);
+  }
+
+  .badge.test {
+    border-color: var(--test-profile);
+    background: color-mix(in srgb, var(--test-profile) 14%, transparent);
+    color: var(--test-profile);
+  }
+
+  /* Holds the badge's place until the profile is known. */
+  .badge.pending {
+    visibility: hidden;
+  }
+
+  .actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-3);
+  }
+
+  @media (max-width: 767.98px) {
+    .page {
+      padding: var(--space-8) var(--space-4);
+    }
+  }
 </style>

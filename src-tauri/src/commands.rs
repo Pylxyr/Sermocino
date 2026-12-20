@@ -13,6 +13,7 @@ pub struct StatusDto {
     profile: &'static str,
     data_dir: String,
     db_path: String,
+    logs_dir: String,
     stats: Option<DbStats>,
     error: Option<String>,
 }
@@ -30,6 +31,7 @@ pub fn get_status(state: State<'_, AppState>) -> StatusDto {
         profile: profile_name(state.profile),
         data_dir: state.paths.data_dir.display().to_string(),
         db_path: state.paths.db_path(state.profile).display().to_string(),
+        logs_dir: state.paths.logs_dir.display().to_string(),
         stats,
         error,
     }
