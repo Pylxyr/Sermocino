@@ -51,6 +51,38 @@ export function switchProfile(profile: Profile): Promise<Status> {
   return invoke<Status>("switch_profile", { profile });
 }
 
+/** The two Twitch accounts: the one that writes in chat, and the channel's. */
+export type Account = "bot" | "broadcaster";
+
+/** A Twitch account that is signed in (`SignedInDto`). */
+export interface SignedIn {
+  login: string;
+}
+
+/** What `get_setup` reports (`SetupDto`). The client secret never comes back. */
+export interface Setup {
+  /** The saved client ID, or `null` before the app is set up. */
+  clientId: string | null;
+  /** Who is signed in as the bot under the current profile. */
+  bot: SignedIn | null;
+  /** Who is signed in as the channel under the current profile. */
+  broadcaster: SignedIn | null;
+  /** To list as the OAuth redirect URL in the Twitch developer console. */
+  redirectUrl: string;
+}
+
+export function getSetup(): Promise<Setup> {
+  return invoke<Setup>("get_setup");
+}
+
+/**
+ * Saves the Twitch app's client ID and secret in Windows Credential Manager.
+ * Rejects with what to fix when either is empty, has spaces or is too long.
+ */
+export function saveAppCredentials(clientId: string, clientSecret: string): Promise<void> {
+  return invoke<void>("save_app_credentials", { clientId, clientSecret });
+}
+
 /**
  * A rejected command's reason, as a sentence to show. Commands reject with
  * plain-language text that starts in lower case and has no full stop.
