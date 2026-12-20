@@ -32,6 +32,14 @@ impl Account {
         }
     }
 
+    /// The other one of the two.
+    pub fn other(self) -> Account {
+        match self {
+            Account::Bot => Account::Broadcaster,
+            Account::Broadcaster => Account::Bot,
+        }
+    }
+
     /// The part of the saved key that names it.
     fn key_name(self) -> &'static str {
         match self {

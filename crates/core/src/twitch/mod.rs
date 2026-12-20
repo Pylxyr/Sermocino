@@ -1,8 +1,12 @@
-//! Everything Twitch: the saved accounts and the permissions they need.
+//! Everything Twitch: the saved accounts, the permissions they need, signing
+//! them in and keeping their tokens fresh.
 
 pub mod account;
 pub mod scopes;
+pub mod signin;
+pub mod tokens;
 
 /// Where Twitch sends the browser back after a sign-in. It must be listed
 /// under the app's OAuth redirect URLs in the Twitch developer console.
+/// [`signin::CALLBACK_ADDR`] listens on its port.
 pub const REDIRECT_URL: &str = "http://localhost:17386/callback";

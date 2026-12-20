@@ -1,12 +1,18 @@
-//! Tauri commands for the Twitch setup: the app credentials and who is signed
-//! in. The client secret and the tokens never travel back to the window.
+//! Tauri commands for the Twitch setup: the app credentials, signing the two
+//! accounts in and out, and who is signed in. The client secret and the
+//! tokens never travel back to the window.
 
 use serde::Serialize;
 use sermocino_core::profile::Profile;
 use sermocino_core::secrets::{SecretError, SecretStore};
 use sermocino_core::twitch::REDIRECT_URL;
-use sermocino_core::twitch::account::{Account, AppCredentials, load_app, load_token, save_app};
-use tauri::State;
+use sermocino_core::twitch::account::{
+    Account, AppCredentials, SavedToken, delete_token, load_app, load_token, save_app, save_token,
+};
+use sermocino_core::twitch::signin::{self, SignInError, check_not_same};
+use tauri::{AppHandle, State};
+use tauri_plugin_opener::OpenerExt;
+use tokio_util::sync::CancellationToken;
 
 use crate::state::{AppState, lock};
 
@@ -81,6 +87,112 @@ fn tolerate_damage<T>(
             Err(format!("couldn't read the saved {what}: {err}"))
         }
     }
+}
+
+/// Signs in `account` in the browser and saves its tokens under the current
+/// profile. A sign-in already in progress is stopped first.
+#[tauri::command]
+pub async fn sign_in(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    account: Account,
+) -> Result<SignedInDto, String> {
+    let profile = *lock(&state.profile);
+    let secrets = state.secrets.as_ref();
+    let credentials = load_app(secrets)
+        .map_err(|err| {
+            tracing::error!(%err, "could not read the app credentials");
+            format!("couldn't read the saved app credentials: {err}")
+        })?
+        .ok_or_else(|| "save the Twitch app's client ID and secret first".to_owned())?;
+
+    let cancel = CancellationToken::new();
+    if let Some(previous) = lock(&state.sign_in).replace(cancel.clone()) {
+        previous.cancel();
+    }
+    // Waits for a stopped sign-in to free the callback port.
+    let _running = state.sign_in_running.lock().await;
+    if cancel.is_cancelled() {
+        return Err(SignInError::Cancelled.to_string());
+    }
+
+    let opener = app.opener();
+    let token = signin::sign_in(
+        &credentials,
+        account,
+        &state.http,
+        |url| {
+            opener
+                .open_url(url.as_str(), None::<&str>)
+                .map_err(|err| err.to_string())
+        },
+        cancel,
+    )
+    .await
+    .map_err(|err| {
+        match err {
+            SignInError::Cancelled => tracing::info!(account = account.label(), "sign-in stopped"),
+            _ => tracing::warn!(account = account.label(), %err, "sign-in failed"),
+        }
+        err.to_string()
+    })?;
+    keep_sign_in(secrets, profile, account, token)
+}
+
+/// Stops the sign-in in progress, if any.
+#[tauri::command]
+pub fn cancel_sign_in(state: State<'_, AppState>) {
+    if let Some(cancel) = lock(&state.sign_in).take() {
+        cancel.cancel();
+    }
+}
+
+/// Forgets the sign-in of `account` under the current profile.
+#[tauri::command]
+pub fn sign_out(state: State<'_, AppState>, account: Account) -> Result<(), String> {
+    let profile = *lock(&state.profile);
+    sign_out_in(state.secrets.as_ref(), profile, account)
+}
+
+/// Saves a finished sign-in, unless the same Twitch user is already signed in
+/// as the other account.
+fn keep_sign_in(
+    secrets: &dyn SecretStore,
+    profile: Profile,
+    account: Account,
+    token: SavedToken,
+) -> Result<SignedInDto, String> {
+    let other = tolerate_damage(
+        load_token(secrets, profile, account.other()),
+        account.other().label(),
+    )?;
+    check_not_same(account, &token.user_id, &token.login, other.as_ref()).map_err(|err| {
+        tracing::warn!(
+            account = account.label(),
+            login = token.login,
+            "refused the same account twice"
+        );
+        err.to_string()
+    })?;
+    save_token(secrets, profile, account, &token).map_err(|err| {
+        tracing::error!(account = account.label(), %err, "could not save the sign-in");
+        format!("couldn't save the sign-in: {err}")
+    })?;
+    tracing::info!(account = account.label(), login = token.login, "signed in");
+    Ok(SignedInDto { login: token.login })
+}
+
+fn sign_out_in(
+    secrets: &dyn SecretStore,
+    profile: Profile,
+    account: Account,
+) -> Result<(), String> {
+    delete_token(secrets, profile, account).map_err(|err| {
+        tracing::error!(account = account.label(), %err, "could not sign out");
+        format!("couldn't sign out the {}: {err}", account.label())
+    })?;
+    tracing::info!(account = account.label(), "signed out");
+    Ok(())
 }
 
 fn save_app_credentials_in(
@@ -182,6 +294,91 @@ mod tests {
         let setup = setup_of(&secrets, Profile::Real).unwrap();
         assert_eq!(setup.client_id, None);
         assert!(setup.bot.is_none());
+    }
+
+    fn signed_in_as(user_id: &str, login: &str) -> SavedToken {
+        SavedToken {
+            user_id: user_id.to_owned(),
+            ..token(login)
+        }
+    }
+
+    #[test]
+    fn a_sign_in_is_saved_under_the_profile() {
+        let secrets = MemorySecrets::default();
+
+        let shown = keep_sign_in(&secrets, Profile::Test, Account::Bot, token("somebot")).unwrap();
+
+        assert_eq!(shown.login, "somebot");
+        let saved = load_token(&secrets, Profile::Test, Account::Bot).unwrap();
+        assert_eq!(saved, Some(token("somebot")));
+        assert_eq!(
+            load_token(&secrets, Profile::Real, Account::Bot).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn the_bot_account_is_refused_as_the_channel() {
+        let secrets = MemorySecrets::default();
+        keep_sign_in(
+            &secrets,
+            Profile::Real,
+            Account::Bot,
+            signed_in_as("1", "pyx"),
+        )
+        .unwrap();
+
+        let err = keep_sign_in(
+            &secrets,
+            Profile::Real,
+            Account::Broadcaster,
+            signed_in_as("1", "pyx"),
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            err,
+            "pyx is already signed in as the bot account. Sign in the channel account with its own Twitch account"
+        );
+        assert_eq!(
+            load_token(&secrets, Profile::Real, Account::Broadcaster).unwrap(),
+            None
+        );
+        // Another user is fine.
+        keep_sign_in(
+            &secrets,
+            Profile::Real,
+            Account::Broadcaster,
+            signed_in_as("2", "chan"),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn signing_out_forgets_only_that_account() {
+        let secrets = MemorySecrets::default();
+        keep_sign_in(
+            &secrets,
+            Profile::Real,
+            Account::Bot,
+            signed_in_as("1", "bot"),
+        )
+        .unwrap();
+        keep_sign_in(
+            &secrets,
+            Profile::Real,
+            Account::Broadcaster,
+            signed_in_as("2", "chan"),
+        )
+        .unwrap();
+
+        sign_out_in(&secrets, Profile::Real, Account::Bot).unwrap();
+        sign_out_in(&secrets, Profile::Real, Account::Bot).unwrap();
+
+        let setup = setup_of(&secrets, Profile::Real).unwrap();
+        assert!(setup.bot.is_none());
+        assert_eq!(setup.broadcaster.map(|b| b.login).as_deref(), Some("chan"));
     }
 
     #[test]
