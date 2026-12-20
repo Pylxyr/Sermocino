@@ -9,3 +9,7 @@ publish = false
 name = "sermocino_core"
 
 [dependencies]
+thiserror = "2.0.21"
+
+[dev-dependencies]
+tempfile = "3.27.0"
