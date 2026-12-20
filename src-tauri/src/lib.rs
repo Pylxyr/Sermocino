@@ -1,22 +1,28 @@
 mod commands;
+mod startup_error;
 mod state;
 mod tray;
 
 use std::env;
-use std::sync::Mutex;
+use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
 
 use sermocino_core::logging::init_logging;
 use sermocino_core::paths::AppPaths;
 use sermocino_core::store::Store;
 use tauri::{AppHandle, Manager, RunEvent, WindowEvent};
 
+use crate::startup_error::{failure_text, show};
 use crate::state::{AppState, LogGuardSlot, PROFILE_ENV, lock, profile_from, profile_name};
 
 const MAIN_WINDOW: &str = "main";
 
+/// Where the logs go, once known, so the startup error can point to them.
+static LOGS_DIR: OnceLock<PathBuf> = OnceLock::new();
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let built = tauri::Builder::default()
         // First, so a second launch hands over to this one before anything
         // else starts, and never opens the database.
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
@@ -39,13 +45,32 @@ pub fn run() {
             commands::get_status,
             commands::open_data_folder,
         ])
-        .build(tauri::generate_context!())
-        .expect("error while building the Sermocino app")
-        .run(|app, event| {
+        .build(tauri::generate_context!());
+    match built {
+        Ok(app) => app.run(|app, event| {
             if let RunEvent::Exit = event {
                 shut_down(app);
             }
-        });
+        }),
+        Err(err) => {
+            tracing::error!(%err, "Sermocino could not start");
+            show(&failure_text(
+                &startup_reason(&err),
+                LOGS_DIR.get().map(PathBuf::as_path),
+            ));
+            std::process::exit(1);
+        }
+    }
+}
+
+/// The reason to show for a build failure. A failure in `start` arrives
+/// wrapped in Tauri's own "error encountered during setup hook" text, so this
+/// unwraps it to `start`'s plain reason.
+fn startup_reason(err: &tauri::Error) -> String {
+    match err {
+        tauri::Error::Setup(inner) => inner.to_string(),
+        other => other.to_string(),
+    }
 }
 
 /// Creates the folders, starts logging, opens the database and adds the tray.
@@ -53,8 +78,10 @@ pub fn run() {
 fn start(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     let paths = AppPaths::from_env()?;
     let profile = profile_from(env::var_os(PROFILE_ENV).as_deref());
-    paths.ensure_dirs()?;
     let guard = init_logging(&paths.logs_dir)?;
+    // Only the first call can set it, and `start` runs once.
+    let _ = LOGS_DIR.set(paths.logs_dir.clone());
+    paths.ensure_dirs()?;
     app.manage(LogGuardSlot(Mutex::new(Some(guard))));
 
     let db_path = paths.db_path(profile);
@@ -114,5 +141,26 @@ pub(crate) fn show_main_window(app: &AppHandle) {
         .and_then(|()| window.set_focus());
     if let Err(err) = shown {
         tracing::warn!(%err, "could not show the window");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_setup_error_shows_its_own_reason() {
+        let inner: Box<dyn std::error::Error> = "environment variable APPDATA is not set".into();
+        let err = tauri::Error::Setup(inner.into());
+        assert_eq!(
+            startup_reason(&err),
+            "environment variable APPDATA is not set"
+        );
+    }
+
+    #[test]
+    fn other_errors_show_their_own_text() {
+        let err = tauri::Error::WindowNotFound;
+        assert_eq!(startup_reason(&err), err.to_string());
     }
 }
