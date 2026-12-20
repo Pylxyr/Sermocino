@@ -1,0 +1,7 @@
+#!/bin/sh
+# Sermocino may only be pushed to its own GitHub repository.
+case "$2" in
+  https://github.com/Pylxyr/Sermocino|https://github.com/Pylxyr/Sermocino.git|git@github.com:Pylxyr/Sermocino.git) exit 0 ;;
+esac
+echo "Sermocino only pushes to github.com/Pylxyr/Sermocino; refusing $2."
+exit 1

@@ -1,0 +1,11 @@
+[package]
+name = "sermocino-core"
+version = "0.1.0"
+description = "Sermocino core logic: paths, logging, store"
+edition = "2024"
+publish = false
+
+[lib]
+name = "sermocino_core"
+
+[dependencies]

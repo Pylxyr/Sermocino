@@ -1,0 +1,16 @@
+docs/
+.superpowers/
+target/
+ui/node_modules/
+ui/dist/
+ui/build/
+ui/.svelte-kit/
+src-tauri/gen/schemas/
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+.env
+.env.*
+*.pem
+*.key
