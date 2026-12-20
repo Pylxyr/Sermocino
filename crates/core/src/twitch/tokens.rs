@@ -148,6 +148,11 @@ impl TokenKeeper {
             .refresh_token(&self.http)
             .await
             .map_err(|err| refresh_error(self.account, err))?;
+        // Signed out or signed in again in Setup meanwhile: this sign-in is
+        // over, and must never be saved back over what Setup left.
+        if !self.still_saved(token)? {
+            return Err(signed_out(self.account, "the sign-in changed in Setup"));
+        }
         *token = fresh;
         self.save(token)?;
         tracing::info!(
@@ -156,6 +161,18 @@ impl TokenKeeper {
             "refreshed the Twitch token"
         );
         Ok(())
+    }
+
+    /// Whether the saved sign-in is still the one `token` came from. A
+    /// damaged entry isn't.
+    fn still_saved(&self, token: &UserToken) -> Result<bool, TokenError> {
+        let saved = match load_token(self.secrets.as_ref(), self.profile, self.account) {
+            Ok(saved) => saved,
+            Err(SecretError::Damaged { .. }) => None,
+            Err(err) => return Err(TokenError::Secrets(err)),
+        };
+        let current = token.refresh_token.as_ref().map(|r| r.secret());
+        Ok(saved.is_some_and(|saved| current == Some(saved.refresh_token.as_str())))
     }
 
     fn save(&self, token: &UserToken) -> Result<(), TokenError> {

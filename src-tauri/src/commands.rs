@@ -107,19 +107,36 @@ pub fn recover_database(app: AppHandle, state: State<'_, AppState>) -> Result<St
     Ok(moved.display().to_string())
 }
 
-/// Switches to `profile`: remembers it for the next start, closes the current
-/// database and opens that profile's own. A database that won't open is
-/// reported in the status, as at startup; the switch still happens.
+/// Switches to `profile`: stops the bot, remembers the profile for the next
+/// start, closes the current database and opens that profile's own. A
+/// database that won't open is reported in the status, as at startup; the
+/// switch still happens.
 #[tauri::command]
-pub fn switch_profile(
+pub async fn switch_profile(
     app: AppHandle,
     state: State<'_, AppState>,
     profile: Profile,
 ) -> Result<StatusDto, String> {
+    // Held throughout, so the bot can't start meanwhile for either profile.
+    let mut bot = state.bot.0.lock().await;
+    let current = *lock(&state.profile);
+    if current != profile {
+        // Before anything else: the session closes before the other
+        // profile's database and sign-ins load, so two never overlap.
+        crate::bot::stop_in(&app, &mut bot).await;
+    }
+    let status = switch_to(&app, &state, profile);
+    drop(bot);
+    crate::bot::refresh_setup(&app);
+    status
+}
+
+/// The switch itself, with the bot stopped.
+fn switch_to(app: &AppHandle, state: &AppState, profile: Profile) -> Result<StatusDto, String> {
     let mut current = lock(&state.profile);
     let mut store = lock(&state.store);
     if *current == profile {
-        return Ok(status_of(&state, profile, store.as_ref()));
+        return Ok(status_of(state, profile, store.as_ref()));
     }
 
     // Saved first: if it fails, nothing has changed yet.
@@ -148,10 +165,10 @@ pub fn switch_profile(
     );
     *current = profile;
 
-    let status = status_of(&state, profile, store.as_ref());
+    let status = status_of(state, profile, store.as_ref());
     drop(store);
     drop(current);
-    tray::refresh(&app, profile, status.stats.as_ref());
+    tray::refresh(app, profile, status.stats.as_ref());
     Ok(status)
 }
 

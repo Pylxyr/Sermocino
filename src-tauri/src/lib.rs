@@ -1,3 +1,4 @@
+mod bot;
 mod commands;
 mod setup;
 mod startup_error;
@@ -8,6 +9,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
+use sermocino_core::bot::setup_complete;
 use sermocino_core::logging::init_logging;
 use sermocino_core::paths::AppPaths;
 use sermocino_core::profile::read_active;
@@ -15,6 +17,7 @@ use sermocino_core::secrets::CredentialManager;
 use sermocino_core::store::Store;
 use tauri::{AppHandle, Manager, RunEvent, WindowEvent};
 
+use crate::bot::BotSlot;
 use crate::startup_error::{failure_text, show};
 use crate::state::{AppState, LogGuardSlot, lock};
 
@@ -45,6 +48,9 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            bot::start_bot,
+            bot::stop_bot,
+            bot::get_bot_state,
             commands::get_status,
             commands::open_data_folder,
             commands::recover_database,
@@ -125,23 +131,27 @@ fn start(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(30))
         .build()?;
+    let secrets = Arc::new(CredentialManager);
+    let complete = setup_complete(secrets.as_ref(), profile);
     app.manage(AppState {
         paths,
         profile: Mutex::new(profile),
         store: Mutex::new(store),
         open_error: Mutex::new(open_error),
-        secrets: Arc::new(CredentialManager),
+        secrets,
         http,
         sign_in: Mutex::new(None),
         sign_in_running: tauri::async_runtime::Mutex::new(()),
+        bot: BotSlot::default(),
     });
-    tray::create(app, profile, stats.as_ref())?;
+    tray::create(app, profile, stats.as_ref(), complete)?;
     Ok(())
 }
 
-/// Closes the database (SQLite checkpoints its WAL on close), then flushes
-/// the log.
+/// Stops the bot and waits for it to close its connection, closes the
+/// database (SQLite checkpoints its WAL on close), then flushes the log.
 fn shut_down(app: &AppHandle) {
+    bot::stop_on_exit(app);
     if let Some(state) = app.try_state::<AppState>() {
         drop(lock(&state.store).take());
     }

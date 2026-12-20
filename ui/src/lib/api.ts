@@ -1,6 +1,8 @@
-// Typed wrappers around the Tauri commands in src-tauri/src/commands.rs.
+// Typed wrappers around the Tauri commands in src-tauri/src/commands.rs,
+// setup.rs and bot.rs, and the events they send.
 
 import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
 export type Profile = "real" | "test";
 
@@ -69,6 +71,8 @@ export interface Setup {
   broadcaster: SignedIn | null;
   /** To list as the OAuth redirect URL in the Twitch developer console. */
   redirectUrl: string;
+  /** The app and both sign-ins are saved, so the bot can start. */
+  complete: boolean;
 }
 
 export function getSetup(): Promise<Setup> {
@@ -102,6 +106,43 @@ export function cancelSignIn(): Promise<void> {
 /** Forgets the sign-in of `account` under the current profile. */
 export function signOut(account: Account): Promise<void> {
   return invoke<void>("sign_out", { account });
+}
+
+/** Where the bot is (`BotState` in sermocino-core). */
+export type BotState =
+  | { kind: "stopped" }
+  | { kind: "starting" }
+  /** Reading chat in `channel` as `bot` (both are Twitch logins). */
+  | { kind: "connected"; channel: string; bot: string }
+  /** The connection dropped; the next try starts in `retryInSecs` seconds. */
+  | { kind: "reconnecting"; attempt: number; retryInSecs: number }
+  /**
+   * Stopped on its own. `reason` is plain-language text in the style of a
+   * command rejection (show it with `reasonOf`); `signInAgain` names the
+   * account to sign in again in Setup, when that is the way out.
+   */
+  | { kind: "failed"; reason: string; signInAgain: Account | null };
+
+/**
+ * Starts the bot for the current profile; does nothing while it runs. How it
+ * goes arrives as `bot-state` events, ending in `failed` if it can't run.
+ */
+export function startBot(): Promise<void> {
+  return invoke<void>("start_bot");
+}
+
+/** Stops the bot and resolves once its connection to Twitch has closed. */
+export function stopBot(): Promise<void> {
+  return invoke<void>("stop_bot");
+}
+
+export function getBotState(): Promise<BotState> {
+  return invoke<BotState>("get_bot_state");
+}
+
+/** Calls `handler` with every change of the bot's state. */
+export function onBotState(handler: (state: BotState) => void): Promise<UnlistenFn> {
+  return listen<BotState>("bot-state", (event) => handler(event.payload));
 }
 
 /**

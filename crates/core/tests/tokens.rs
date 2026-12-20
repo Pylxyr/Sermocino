@@ -12,7 +12,7 @@ use axum::routing::{get, post};
 use sermocino_core::profile::Profile;
 use sermocino_core::secrets::{MemorySecrets, SecretStore};
 use sermocino_core::twitch::account::{
-    Account, AppCredentials, SavedToken, load_token, save_token,
+    Account, AppCredentials, SavedToken, delete_token, load_token, save_token,
 };
 use sermocino_core::twitch::tokens::{TokenError, TokenKeeper};
 use tokio::net::TcpListener;
@@ -151,6 +151,28 @@ async fn tokens_are_checked_refreshed_and_saved() {
         "fresh-access"
     );
     assert_eq!(stored(&secrets).access_token, "fresh-access");
+
+    // Signed out while the token was in use: a refresh never saves it back.
+    let kept = keeper(&secrets, Some(saved("good-access", "good-refresh")))
+        .await
+        .unwrap();
+    delete_token(secrets.as_ref(), Profile::Test, Account::Bot).unwrap();
+    let err = kept.refresh_now().await.unwrap_err();
+    assert!(matches!(err, TokenError::SignInAgain { .. }), "{err:?}");
+    assert_eq!(
+        load_token(secrets.as_ref(), Profile::Test, Account::Bot).unwrap(),
+        None
+    );
+
+    // Signed in again meanwhile: the new sign-in is kept, not overwritten.
+    let kept = keeper(&secrets, Some(saved("good-access", "good-refresh")))
+        .await
+        .unwrap();
+    let newer = saved("newer-access", "newer-refresh");
+    save_token(secrets.as_ref(), Profile::Test, Account::Bot, &newer).unwrap();
+    let err = kept.refresh_now().await.unwrap_err();
+    assert!(matches!(err, TokenError::SignInAgain { .. }), "{err:?}");
+    assert_eq!(stored(&secrets), newer);
 
     // A refresh Twitch refuses means signing in again; nothing secret is said.
     let err = keeper(&secrets, Some(saved("expired-access", "revoked-refresh")))

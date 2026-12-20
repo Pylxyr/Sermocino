@@ -18,6 +18,17 @@ use sermocino_core::twitch::eventsub::{SubscribeError, Subscriber};
 /// Taken by every test that starts a server.
 pub static CLI_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// Set on every `twitch.exe` the tests run. The CLI asks GitHub for a newer
+/// version on each command and crashes when GitHub's rate limit refuses it;
+/// tests must not touch the network anyway. A proxy that refuses every
+/// connection makes that check fail quietly, while the calls to the local
+/// mock server go direct.
+const OFFLINE: [(&str, &str); 3] = [
+    ("HTTPS_PROXY", "http://127.0.0.1:9"),
+    ("HTTP_PROXY", "http://127.0.0.1:9"),
+    ("NO_PROXY", "127.0.0.1,localhost"),
+];
+
 /// How long the server may take to start listening.
 const START_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -36,6 +47,7 @@ impl TwitchCli {
         let exe = find_cli();
         let port = free_port();
         let mut child = Command::new(&exe)
+            .envs(OFFLINE)
             .args(["event", "websocket", "start-server", "--port"])
             .arg(port.to_string())
             .stdin(Stdio::null())
@@ -155,6 +167,7 @@ impl TwitchCli {
 
     async fn command(&self, args: &[&str]) {
         let output = tokio::process::Command::new(&self.exe)
+            .envs(OFFLINE)
             .args(args)
             .stdin(Stdio::null())
             .output()
