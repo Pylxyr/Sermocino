@@ -1,8 +1,10 @@
 //! Everything Twitch: the saved accounts, the permissions they need, signing
-//! them in, keeping their tokens fresh and reading events over EventSub.
+//! them in, keeping their tokens fresh, reading events over EventSub and
+//! calling Helix.
 
 pub mod account;
 pub mod eventsub;
+pub mod helix;
 pub mod scopes;
 pub mod signin;
 pub mod tokens;

@@ -3,6 +3,7 @@
 //! tokens never travel back to the window.
 
 use serde::Serialize;
+use sermocino_core::bot::setup_complete;
 use sermocino_core::profile::Profile;
 use sermocino_core::secrets::{SecretError, SecretStore};
 use sermocino_core::twitch::REDIRECT_URL;
@@ -14,6 +15,7 @@ use tauri::{AppHandle, State};
 use tauri_plugin_opener::OpenerExt;
 use tokio_util::sync::CancellationToken;
 
+use crate::bot::{refresh_setup, stop_in};
 use crate::state::{AppState, lock};
 
 /// A signed-in account, as far as the window needs to know.
@@ -31,6 +33,8 @@ pub struct SetupDto {
     broadcaster: Option<SignedInDto>,
     /// What to list as the OAuth redirect URL in the Twitch developer console.
     redirect_url: String,
+    /// The app and both sign-ins are saved, so the bot can start.
+    complete: bool,
 }
 
 #[tauri::command]
@@ -41,11 +45,14 @@ pub fn get_setup(state: State<'_, AppState>) -> Result<SetupDto, String> {
 
 #[tauri::command]
 pub fn save_app_credentials(
+    app: AppHandle,
     state: State<'_, AppState>,
     client_id: String,
     client_secret: String,
 ) -> Result<(), String> {
-    save_app_credentials_in(state.secrets.as_ref(), &client_id, &client_secret)
+    save_app_credentials_in(state.secrets.as_ref(), &client_id, &client_secret)?;
+    refresh_setup(&app);
+    Ok(())
 }
 
 fn setup_of(secrets: &dyn SecretStore, profile: Profile) -> Result<SetupDto, String> {
@@ -55,6 +62,7 @@ fn setup_of(secrets: &dyn SecretStore, profile: Profile) -> Result<SetupDto, Str
         bot: signed_in(secrets, profile, Account::Bot)?,
         broadcaster: signed_in(secrets, profile, Account::Broadcaster)?,
         redirect_url: REDIRECT_URL.to_owned(),
+        complete: setup_complete(secrets, profile),
     })
 }
 
@@ -136,7 +144,17 @@ pub async fn sign_in(
         }
         err.to_string()
     })?;
-    keep_sign_in(secrets, profile, account, token)
+    // The bot stops before its sign-in changes, so it never runs on the
+    // replaced one. Held from here, so it can't start again meanwhile, and
+    // the profile can't switch.
+    let mut bot = state.bot.0.lock().await;
+    if *lock(&state.profile) == profile {
+        stop_in(&app, &mut bot).await;
+    }
+    let signed_in = keep_sign_in(secrets, profile, account, token)?;
+    drop(bot);
+    refresh_setup(&app);
+    Ok(signed_in)
 }
 
 /// Stops the sign-in in progress, if any.
@@ -147,11 +165,21 @@ pub fn cancel_sign_in(state: State<'_, AppState>) {
     }
 }
 
-/// Forgets the sign-in of `account` under the current profile.
+/// Forgets the sign-in of `account` under the current profile, stopping the
+/// bot first: it can't run on a sign-in that is gone.
 #[tauri::command]
-pub fn sign_out(state: State<'_, AppState>, account: Account) -> Result<(), String> {
+pub async fn sign_out(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    account: Account,
+) -> Result<(), String> {
+    let mut bot = state.bot.0.lock().await;
     let profile = *lock(&state.profile);
-    sign_out_in(state.secrets.as_ref(), profile, account)
+    stop_in(&app, &mut bot).await;
+    sign_out_in(state.secrets.as_ref(), profile, account)?;
+    drop(bot);
+    refresh_setup(&app);
+    Ok(())
 }
 
 /// Saves a finished sign-in, unless the same Twitch user is already signed in
@@ -234,6 +262,38 @@ mod tests {
         assert_eq!(setup.client_id, None);
         assert!(setup.bot.is_none() && setup.broadcaster.is_none());
         assert_eq!(setup.redirect_url, "http://localhost:17386/callback");
+        assert!(!setup.complete);
+    }
+
+    #[test]
+    fn setup_is_complete_with_the_app_and_both_sign_ins() {
+        let secrets = MemorySecrets::default();
+        save_app_credentials_in(&secrets, "my-client", "my-secret-value").unwrap();
+        keep_sign_in(
+            &secrets,
+            Profile::Test,
+            Account::Bot,
+            signed_in_as("1", "bot"),
+        )
+        .unwrap();
+        assert!(!setup_of(&secrets, Profile::Test).unwrap().complete);
+
+        keep_sign_in(
+            &secrets,
+            Profile::Test,
+            Account::Broadcaster,
+            signed_in_as("2", "chan"),
+        )
+        .unwrap();
+
+        let setup = setup_of(&secrets, Profile::Test).unwrap();
+        assert!(setup.complete);
+        assert!(
+            serde_json::to_string(&setup)
+                .unwrap()
+                .contains(r#""complete":true"#)
+        );
+        assert!(!setup_of(&secrets, Profile::Real).unwrap().complete);
     }
 
     #[test]
