@@ -1,13 +1,11 @@
 <script lang="ts">
   import { invoke } from "@tauri-apps/api/core";
 
-  let name = $state("");
-  let greetMsg = $state("");
+  let statusJson = $state("");
 
-  async function greet(event: Event) {
+  async function loadStatus(event: Event) {
     event.preventDefault();
-    // Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
-    greetMsg = await invoke("greet", { name });
+    statusJson = JSON.stringify(await invoke("get_status"), null, 2);
   }
 </script>
 
@@ -27,11 +25,10 @@
   </div>
   <p>Click on the Tauri, Vite, and SvelteKit logos to learn more.</p>
 
-  <form class="row" onsubmit={greet}>
-    <input id="greet-input" placeholder="Enter a name..." bind:value={name} />
-    <button type="submit">Greet</button>
+  <form class="row" onsubmit={loadStatus}>
+    <button type="submit">Get status</button>
   </form>
-  <p>{greetMsg}</p>
+  <pre>{statusJson}</pre>
 </main>
 
 <style>
@@ -98,7 +95,6 @@ h1 {
   text-align: center;
 }
 
-input,
 button {
   border-radius: 8px;
   border: 1px solid transparent;
@@ -124,13 +120,8 @@ button:active {
   background-color: #e8e8e8;
 }
 
-input,
 button {
   outline: none;
-}
-
-#greet-input {
-  margin-right: 5px;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -143,7 +134,6 @@ button {
     color: #24c8db;
   }
 
-  input,
   button {
     color: #ffffff;
     background-color: #0f0f0f98;

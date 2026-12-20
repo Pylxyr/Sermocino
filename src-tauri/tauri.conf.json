@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "sermocino",
+  "productName": "Sermocino",
   "version": "0.1.0",
   "identifier": "local.sermocino.app",
   "build": {
@@ -12,9 +12,12 @@
   "app": {
     "windows": [
       {
-        "title": "sermocino",
-        "width": 800,
-        "height": 600
+        "label": "main",
+        "title": "Sermocino",
+        "width": 1100,
+        "height": 720,
+        "minWidth": 900,
+        "minHeight": 600
       }
     ],
     "security": {
