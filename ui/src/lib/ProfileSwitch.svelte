@@ -27,7 +27,7 @@
     { value: "test", label: "Test" },
   ];
 
-  const radios: Record<string, HTMLButtonElement> = {};
+  const radios = $state<Record<string, HTMLButtonElement>>({});
 
   /** Puts focus on the checked option, for when the control focused last is gone. */
   export function focus() {
