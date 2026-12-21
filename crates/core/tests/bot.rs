@@ -16,7 +16,8 @@ use sermocino_core::twitch::eventsub::{
 use sermocino_core::twitch::helix::{ChatSender, SendError};
 use sermocino_core::twitch::tokens::TokenError;
 use support::twitch_cli::{CLI_LOCK, CliSubscriber, TwitchCli};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Notify, mpsc, watch};
+use tokio_util::sync::CancellationToken;
 
 const BOT_ID: &str = "900";
 
@@ -95,9 +96,12 @@ async fn answers(chat: &FakeChat, events: Vec<SessionEvent>) {
         tx.send(event).await.unwrap();
     }
     drop(tx);
-    tokio::time::timeout(TIMEOUT, run_bot(rx, chat, names(), BOT_ID, state))
-        .await
-        .expect("run_bot to end once the events end");
+    tokio::time::timeout(
+        TIMEOUT,
+        run_bot(rx, chat, names(), BOT_ID, state, CancellationToken::new()),
+    )
+    .await
+    .expect("run_bot to end once the events end");
 }
 
 #[tokio::test]
@@ -146,7 +150,9 @@ async fn states_follow_the_session() {
     let (tx, rx) = mpsc::channel(16);
     let (state, mut watching) = watch::channel(BotState::Starting);
     let chat = FakeChat::default();
-    let bot = tokio::spawn(async move { run_bot(rx, &chat, names(), BOT_ID, state).await });
+    let bot = tokio::spawn(async move {
+        run_bot(rx, &chat, names(), BOT_ID, state, CancellationToken::new()).await
+    });
 
     let mut seen = vec![watching.borrow_and_update().clone()];
     for event in [
@@ -182,6 +188,69 @@ async fn states_follow_the_session() {
             connected(),
         ]
     );
+}
+
+/// A chat whose replies never get through, as with the internet gone.
+#[derive(Default)]
+struct StuckChat {
+    replying: Notify,
+}
+
+impl ChatSender for StuckChat {
+    async fn say(&self, _text: &str) -> Result<(), SendError> {
+        self.replying.notify_one();
+        std::future::pending().await
+    }
+}
+
+#[tokio::test]
+async fn stopping_ends_a_reply_in_flight() {
+    let (tx, rx) = mpsc::channel(16);
+    let (state, _watching) = watch::channel(BotState::Starting);
+    let chat = Arc::new(StuckChat::default());
+    let cancel = CancellationToken::new();
+    let bot = tokio::spawn({
+        let chat = Arc::clone(&chat);
+        let cancel = cancel.clone();
+        async move { run_bot(rx, &*chat, names(), BOT_ID, state, cancel).await }
+    });
+    tx.send(SessionEvent::Connected).await.unwrap();
+    tx.send(chat_line("f1", "id1", "!ping", Some("moderator")))
+        .await
+        .unwrap();
+    tokio::time::timeout(TIMEOUT, chat.replying.notified())
+        .await
+        .expect("the reply to start");
+
+    cancel.cancel();
+
+    tokio::time::timeout(Duration::from_secs(2), bot)
+        .await
+        .expect("run_bot to end promptly")
+        .unwrap();
+    drop(tx);
+}
+
+#[tokio::test]
+async fn stopping_ends_the_wait_for_chat() {
+    let (tx, rx) = mpsc::channel(16);
+    let (state, _watching) = watch::channel(BotState::Starting);
+    let cancel = CancellationToken::new();
+    let bot = tokio::spawn({
+        let cancel = cancel.clone();
+        async move {
+            run_bot(rx, &FakeChat::default(), names(), BOT_ID, state, cancel).await;
+        }
+    });
+    tx.send(SessionEvent::Connected).await.unwrap();
+
+    cancel.cancel();
+
+    tokio::time::timeout(Duration::from_secs(2), bot)
+        .await
+        .expect("run_bot to end promptly")
+        .unwrap();
+    drop(tx);
 }
 
 /// The CLI's mock server for subscriptions, and a fake chat.
