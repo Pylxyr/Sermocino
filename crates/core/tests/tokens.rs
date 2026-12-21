@@ -4,7 +4,8 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use axum::Router;
 use axum::http::{HeaderMap, StatusCode, header};
@@ -17,6 +18,7 @@ use sermocino_core::twitch::account::{
 };
 use sermocino_core::twitch::tokens::{TokenError, TokenKeeper};
 use tokio::net::TcpListener;
+use tokio::sync::Notify;
 
 const VALID: &[&str] = &["good-access", "fresh-access", "newest-access"];
 
@@ -47,14 +49,26 @@ async fn validate(headers: HeaderMap) -> Response {
     }
 }
 
+/// Holds the refresh of `held-refresh` until released.
+#[derive(Default)]
+struct Hold {
+    entered: Notify,
+    release: Notify,
+}
+
 /// A refresh: the form is in the body.
-async fn token(body: String) -> Response {
+async fn token(hold: Arc<Hold>, body: String) -> Response {
     let form: HashMap<String, String> = url::form_urlencoded::parse(body.as_bytes())
         .into_owned()
         .collect();
     let next = match form.get("refresh_token").map(String::as_str) {
         Some("good-refresh") => Some("fresh"),
         Some("fresh-refresh") => Some("newest"),
+        Some("held-refresh") => {
+            hold.entered.notify_one();
+            hold.release.notified().await;
+            Some("released")
+        }
         _ => None,
     };
     if let Some(next) = next {
@@ -82,11 +96,11 @@ fn saved(access: &str, refresh: &str) -> SavedToken {
     }
 }
 
-/// Credential Manager failing a write when told to.
+/// Credential Manager failing the next `failing_sets` writes.
 #[derive(Default)]
 struct Flaky {
     secrets: MemorySecrets,
-    fail_next_set: AtomicBool,
+    failing_sets: AtomicUsize,
 }
 
 impl SecretStore for Flaky {
@@ -95,7 +109,10 @@ impl SecretStore for Flaky {
     }
 
     fn set(&self, key: &str, value: &str) -> Result<(), SecretError> {
-        if self.fail_next_set.swap(false, Ordering::SeqCst) {
+        let failing = self
+            .failing_sets
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+        if failing.is_ok() {
             return Err(SecretError::Store("the write failed".to_owned()));
         }
         self.secrets.set(key, value)
@@ -136,9 +153,14 @@ fn stored(secrets: &dyn SecretStore) -> SavedToken {
 async fn tokens_are_checked_refreshed_and_saved() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let twitch = Router::new()
-        .route("/validate", get(validate))
-        .route("/token", post(token));
+    let hold = Arc::new(Hold::default());
+    let twitch = Router::new().route("/validate", get(validate)).route(
+        "/token",
+        post({
+            let hold = Arc::clone(&hold);
+            move |body| token(hold, body)
+        }),
+    );
     tokio::spawn(axum::serve(listener, twitch).into_future());
     // SAFETY: the only test in this binary, set before anything reads it.
     unsafe { std::env::set_var("TWITCH_OAUTH2_URL", format!("http://{addr}/")) };
@@ -212,7 +234,7 @@ async fn tokens_are_checked_refreshed_and_saved() {
     let kept = keeper(&flaky, Some(saved("good-access", "good-refresh")))
         .await
         .unwrap();
-    flaky.fail_next_set.store(true, Ordering::SeqCst);
+    flaky.failing_sets.store(1, Ordering::SeqCst);
     let first = kept.refresh_now().await;
     assert_eq!(stored(flaky.as_ref()).refresh_token, "good-refresh");
     let second = kept.refresh_now().await;
@@ -228,7 +250,7 @@ async fn tokens_are_checked_refreshed_and_saved() {
     let kept = keeper(&flaky, Some(saved("good-access", "good-refresh")))
         .await
         .unwrap();
-    flaky.fail_next_set.store(true, Ordering::SeqCst);
+    flaky.failing_sets.store(1, Ordering::SeqCst);
     kept.refresh_now().await.unwrap();
     assert_eq!(stored(flaky.as_ref()).refresh_token, "good-refresh");
     assert_eq!(
@@ -236,6 +258,40 @@ async fn tokens_are_checked_refreshed_and_saved() {
         "fresh-access"
     );
     assert_eq!(stored(flaky.as_ref()).refresh_token, "fresh-refresh");
+
+    // A retry that fails again waits before the next, rather than asking
+    // Credential Manager on every use; a renewal saves at once.
+    let kept = keeper(&flaky, Some(saved("good-access", "good-refresh")))
+        .await
+        .unwrap();
+    flaky.failing_sets.store(2, Ordering::SeqCst);
+    kept.refresh_now().await.unwrap();
+    kept.token().await.unwrap();
+    kept.token().await.unwrap();
+    assert_eq!(stored(flaky.as_ref()).refresh_token, "good-refresh");
+    kept.refresh_now().await.unwrap();
+    assert_eq!(stored(flaky.as_ref()).refresh_token, "newest-refresh");
+
+    // Stopped while Twitch renews the token: Twitch has spent the old refresh
+    // token, so the renewal still finishes and is saved.
+    let kept = keeper(&secrets, Some(saved("good-access", "held-refresh")))
+        .await
+        .unwrap();
+    tokio::select! {
+        renewed = kept.refresh_now() => panic!("the refresh wasn't held: {renewed:?}"),
+        () = hold.entered.notified() => {}
+    }
+    hold.release.notify_one();
+    let renewed = tokio::time::timeout(Duration::from_secs(5), kept.token())
+        .await
+        .expect("the renewal to finish")
+        .unwrap();
+    assert_eq!(renewed.access_token.secret(), "released-access");
+    let after = stored(secrets.as_ref());
+    assert_eq!(
+        (after.access_token.as_str(), after.refresh_token.as_str()),
+        ("released-access", "released-refresh")
+    );
 
     // A refresh Twitch refuses means signing in again; nothing secret is said.
     let err = keeper(&secrets, Some(saved("expired-access", "revoked-refresh")))
