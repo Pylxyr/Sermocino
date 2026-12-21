@@ -30,8 +30,10 @@ pub mod testing {
     pub use super::session::{Action, Session};
 }
 
-/// Twitch's EventSub WebSocket, with the longest keepalive Twitch allows.
-pub const EVENTSUB_URL: &str = "wss://eventsub.wss.twitch.tv/ws?keepalive_timeout_seconds=30";
+/// Twitch's EventSub WebSocket. Twitch sends a keepalive after this many
+/// quiet seconds (it allows 10 to 600); the shortest, plus
+/// [`SessionConfig::keepalive_grace`], notices a lost connection within 20.
+pub const EVENTSUB_URL: &str = "wss://eventsub.wss.twitch.tv/ws?keepalive_timeout_seconds=10";
 
 /// One event Twitch sent for a subscription.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -438,4 +440,22 @@ async fn close(mut socket: Socket) {
 /// Sends a close frame without waiting for the answer.
 async fn close_frame(mut socket: Socket) {
     let _ = socket.close(None).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_lost_connection_is_noticed_within_20_seconds() {
+        let config = SessionConfig::default();
+        let (_, asked) = config
+            .url
+            .split_once("keepalive_timeout_seconds=")
+            .expect("the URL asks for a keepalive");
+        let keepalive = Duration::from_secs(asked.parse().unwrap());
+
+        assert!(keepalive >= Duration::from_secs(10), "Twitch's least");
+        assert!(keepalive + config.keepalive_grace <= Duration::from_secs(20));
+    }
 }
