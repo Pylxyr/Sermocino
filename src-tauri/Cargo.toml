@@ -12,6 +12,9 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 [dependencies]
 sermocino-core = { path = "../crates/core" }
 serde = { version = "1.0.230", features = ["derive"] }
+# Never turn on tauri-runtime-wry's `tracing` feature: it makes an event sent
+# to the window from another thread wait for the main thread, which Quit
+# blocks while it stops the bot (see `publish` in src/bot.rs).
 tauri = { version = "2.13.1", features = ["tray-icon"] }
 tauri-plugin-opener = "2.7.3"
 tauri-plugin-single-instance = "2.5.5"
