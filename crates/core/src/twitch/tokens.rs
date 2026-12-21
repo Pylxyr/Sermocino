@@ -39,13 +39,30 @@ pub enum TokenError {
     Secrets(#[from] SecretError),
 }
 
+/// The token in use, and the refresh token last saved for it. They differ
+/// while a renewed token couldn't be saved yet.
+struct Live {
+    token: UserToken,
+    saved_refresh: String,
+}
+
+impl Live {
+    fn refresh_token(&self) -> &str {
+        self.token.refresh_token.as_ref().map_or("", |r| r.secret())
+    }
+
+    fn unsaved(&self) -> bool {
+        self.refresh_token() != self.saved_refresh
+    }
+}
+
 /// One account's live token.
 pub struct TokenKeeper {
     secrets: Arc<dyn SecretStore>,
     profile: Profile,
     account: Account,
     http: reqwest::Client,
-    token: Mutex<UserToken>,
+    live: Mutex<Live>,
     user_id: String,
     login: String,
 }
@@ -84,6 +101,7 @@ impl TokenKeeper {
         .await
         .map_err(|err| retrieve_error(account, err))?;
 
+        let renewed = token.access_token.secret() != saved.access_token;
         let keeper = Self {
             user_id: token.user_id.as_str().to_owned(),
             login: token.login.as_str().to_owned(),
@@ -91,43 +109,48 @@ impl TokenKeeper {
             profile,
             account,
             http,
-            token: Mutex::new(token),
+            live: Mutex::new(Live {
+                token,
+                saved_refresh: saved.refresh_token,
+            }),
         };
-        let token = keeper.token.lock().await;
-        if token.access_token.secret() != saved.access_token {
-            keeper.save(&token)?;
+        if renewed {
             tracing::info!(
                 account = account.label(),
                 login = keeper.login,
                 "refreshed the Twitch token"
             );
+            let mut live = keeper.live.lock().await;
+            keeper.save(&mut live);
         }
-        drop(token);
         Ok(keeper)
     }
 
     /// The token to use, refreshed first when it is about to expire.
+    /// A renewed token that couldn't be saved is saved again first.
     pub async fn token(&self) -> Result<UserToken, TokenError> {
-        let mut token = self.token.lock().await;
-        if needs_refresh(token.expires_in()) {
-            self.refresh(&mut token).await?;
+        let mut live = self.live.lock().await;
+        if needs_refresh(live.token.expires_in()) {
+            self.refresh(&mut live).await?;
+        } else if live.unsaved() {
+            self.save_again(&mut live)?;
         }
-        Ok(token.clone())
+        Ok(live.token.clone())
     }
 
     /// Refreshes the token now, after Twitch refused it.
     pub async fn refresh_now(&self) -> Result<(), TokenError> {
-        let mut token = self.token.lock().await;
-        self.refresh(&mut token).await
+        let mut live = self.live.lock().await;
+        self.refresh(&mut live).await
     }
 
     /// Checks the token with Twitch, which asks for this hourly, and
     /// refreshes it when Twitch no longer accepts it.
     pub async fn validate(&self) -> Result<(), TokenError> {
-        let mut token = self.token.lock().await;
-        match token.validate_token(&self.http).await {
+        let mut live = self.live.lock().await;
+        match live.token.validate_token(&self.http).await {
             Ok(_) => Ok(()),
-            Err(ValidationError::NotAuthorized) => self.refresh(&mut token).await,
+            Err(ValidationError::NotAuthorized) => self.refresh(&mut live).await,
             Err(err) => Err(validation_error(self.account, err)),
         }
     }
@@ -141,51 +164,76 @@ impl TokenKeeper {
     }
 
     /// Refreshes a copy, so a failed attempt keeps the refresh token for the
-    /// next one; the new token replaces the old and is saved.
-    async fn refresh(&self, token: &mut UserToken) -> Result<(), TokenError> {
-        let mut fresh = token.clone();
+    /// next one; the new token replaces the old and is saved. Twitch has
+    /// spent the old refresh token by then, so the new one is kept even when
+    /// saving it fails, and saved with the next renewal.
+    async fn refresh(&self, live: &mut Live) -> Result<(), TokenError> {
+        let mut fresh = live.token.clone();
         fresh
             .refresh_token(&self.http)
             .await
             .map_err(|err| refresh_error(self.account, err))?;
         // Signed out or signed in again in Setup meanwhile: this sign-in is
-        // over, and must never be saved back over what Setup left.
-        if !self.still_saved(token)? {
+        // over, and must never be saved back over what Setup left. When the
+        // saved sign-in can't be read, the new token is kept unsaved.
+        let still_saved = self.still_saved(live);
+        if matches!(still_saved, Ok(false)) {
             return Err(signed_out(self.account, "the sign-in changed in Setup"));
         }
-        *token = fresh;
-        self.save(token)?;
+        live.token = fresh;
         tracing::info!(
             account = self.account.label(),
             login = self.login,
             "refreshed the Twitch token"
         );
+        if still_saved.is_ok() {
+            self.save(live);
+        }
         Ok(())
     }
 
-    /// Whether the saved sign-in is still the one `token` came from. A
+    /// Saves a renewed token that couldn't be saved before, unless Setup
+    /// changed the sign-in meanwhile.
+    fn save_again(&self, live: &mut Live) -> Result<(), TokenError> {
+        match self.still_saved(live) {
+            Ok(true) => self.save(live),
+            Ok(false) => return Err(signed_out(self.account, "the sign-in changed in Setup")),
+            // Logged; tried again next time.
+            Err(_) => {}
+        }
+        Ok(())
+    }
+
+    /// Whether the saved sign-in is still the one last saved from here. A
     /// damaged entry isn't.
-    fn still_saved(&self, token: &UserToken) -> Result<bool, TokenError> {
+    fn still_saved(&self, live: &Live) -> Result<bool, TokenError> {
         let saved = match load_token(self.secrets.as_ref(), self.profile, self.account) {
             Ok(saved) => saved,
             Err(SecretError::Damaged { .. }) => None,
-            Err(err) => return Err(TokenError::Secrets(err)),
+            Err(err) => {
+                tracing::error!(account = self.account.label(), %err, "could not read the saved sign-in");
+                return Err(TokenError::Secrets(err));
+            }
         };
-        let current = token.refresh_token.as_ref().map(|r| r.secret());
-        Ok(saved.is_some_and(|saved| current == Some(saved.refresh_token.as_str())))
+        Ok(saved.is_some_and(|saved| saved.refresh_token == live.saved_refresh))
     }
 
-    fn save(&self, token: &UserToken) -> Result<(), TokenError> {
-        save_token(
+    /// Saves the token in use. A failure is logged and leaves it unsaved, to
+    /// be saved again later.
+    fn save(&self, live: &mut Live) {
+        match save_token(
             self.secrets.as_ref(),
             self.profile,
             self.account,
-            &saved_token(token),
-        )
-        .map_err(|err| {
-            tracing::error!(account = self.account.label(), %err, "could not save the refreshed token");
-            TokenError::Secrets(err)
-        })
+            &saved_token(&live.token),
+        ) {
+            Ok(()) => live.saved_refresh = live.refresh_token().to_owned(),
+            Err(err) => tracing::error!(
+                account = self.account.label(),
+                %err,
+                "could not save the refreshed token; keeping it and trying again later"
+            ),
+        }
     }
 }
 

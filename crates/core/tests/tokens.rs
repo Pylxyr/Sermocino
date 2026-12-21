@@ -4,20 +4,21 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use axum::Router;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use sermocino_core::profile::Profile;
-use sermocino_core::secrets::{MemorySecrets, SecretStore};
+use sermocino_core::secrets::{MemorySecrets, SecretError, SecretStore};
 use sermocino_core::twitch::account::{
     Account, AppCredentials, SavedToken, delete_token, load_token, save_token,
 };
 use sermocino_core::twitch::tokens::{TokenError, TokenKeeper};
 use tokio::net::TcpListener;
 
-const VALID: &[&str] = &["good-access", "fresh-access"];
+const VALID: &[&str] = &["good-access", "fresh-access", "newest-access"];
 
 fn json(status: StatusCode, body: &str) -> Response {
     (
@@ -51,10 +52,17 @@ async fn token(body: String) -> Response {
     let form: HashMap<String, String> = url::form_urlencoded::parse(body.as_bytes())
         .into_owned()
         .collect();
-    if form.get("refresh_token").map(String::as_str) == Some("good-refresh") {
+    let next = match form.get("refresh_token").map(String::as_str) {
+        Some("good-refresh") => Some("fresh"),
+        Some("fresh-refresh") => Some("newest"),
+        _ => None,
+    };
+    if let Some(next) = next {
         json(
             StatusCode::OK,
-            r#"{"access_token":"fresh-access","refresh_token":"fresh-refresh","expires_in":14000,"scope":["user:read:chat"],"token_type":"bearer"}"#,
+            &format!(
+                r#"{{"access_token":"{next}-access","refresh_token":"{next}-refresh","expires_in":14000,"scope":["user:read:chat"],"token_type":"bearer"}}"#
+            ),
         )
     } else {
         json(
@@ -74,8 +82,32 @@ fn saved(access: &str, refresh: &str) -> SavedToken {
     }
 }
 
+/// Credential Manager failing a write when told to.
+#[derive(Default)]
+struct Flaky {
+    secrets: MemorySecrets,
+    fail_next_set: AtomicBool,
+}
+
+impl SecretStore for Flaky {
+    fn get(&self, key: &str) -> Result<Option<String>, SecretError> {
+        self.secrets.get(key)
+    }
+
+    fn set(&self, key: &str, value: &str) -> Result<(), SecretError> {
+        if self.fail_next_set.swap(false, Ordering::SeqCst) {
+            return Err(SecretError::Store("the write failed".to_owned()));
+        }
+        self.secrets.set(key, value)
+    }
+
+    fn delete(&self, key: &str) -> Result<(), SecretError> {
+        self.secrets.delete(key)
+    }
+}
+
 async fn keeper(
-    secrets: &Arc<MemorySecrets>,
+    secrets: &Arc<impl SecretStore + 'static>,
     token: Option<SavedToken>,
 ) -> Result<TokenKeeper, TokenError> {
     let store: Arc<dyn SecretStore> = secrets.clone();
@@ -94,7 +126,7 @@ async fn keeper(
     .await
 }
 
-fn stored(secrets: &MemorySecrets) -> SavedToken {
+fn stored(secrets: &dyn SecretStore) -> SavedToken {
     load_token(secrets, Profile::Test, Account::Bot)
         .unwrap()
         .unwrap()
@@ -122,7 +154,7 @@ async fn tokens_are_checked_refreshed_and_saved() {
         "good-access"
     );
     kept.validate().await.unwrap();
-    assert_eq!(stored(&secrets).access_token, "good-access");
+    assert_eq!(stored(secrets.as_ref()).access_token, "good-access");
     let shown = format!("{kept:?}");
     assert!(
         shown.contains("somebot") && !shown.contains("access"),
@@ -135,7 +167,7 @@ async fn tokens_are_checked_refreshed_and_saved() {
         kept.token().await.unwrap().access_token.secret(),
         "fresh-access"
     );
-    let after = stored(&secrets);
+    let after = stored(secrets.as_ref());
     assert_eq!(
         (after.access_token.as_str(), after.refresh_token.as_str()),
         ("fresh-access", "fresh-refresh")
@@ -150,7 +182,7 @@ async fn tokens_are_checked_refreshed_and_saved() {
         kept.token().await.unwrap().access_token.secret(),
         "fresh-access"
     );
-    assert_eq!(stored(&secrets).access_token, "fresh-access");
+    assert_eq!(stored(secrets.as_ref()).access_token, "fresh-access");
 
     // Signed out while the token was in use: a refresh never saves it back.
     let kept = keeper(&secrets, Some(saved("good-access", "good-refresh")))
@@ -172,7 +204,38 @@ async fn tokens_are_checked_refreshed_and_saved() {
     save_token(secrets.as_ref(), Profile::Test, Account::Bot, &newer).unwrap();
     let err = kept.refresh_now().await.unwrap_err();
     assert!(matches!(err, TokenError::SignInAgain { .. }), "{err:?}");
-    assert_eq!(stored(&secrets), newer);
+    assert_eq!(stored(secrets.as_ref()), newer);
+
+    // A renewed token that couldn't be saved is kept, and saved with the
+    // next renewal rather than taken for a sign-in changed in Setup.
+    let flaky = Arc::new(Flaky::default());
+    let kept = keeper(&flaky, Some(saved("good-access", "good-refresh")))
+        .await
+        .unwrap();
+    flaky.fail_next_set.store(true, Ordering::SeqCst);
+    let first = kept.refresh_now().await;
+    assert_eq!(stored(flaky.as_ref()).refresh_token, "good-refresh");
+    let second = kept.refresh_now().await;
+    assert!(second.is_ok(), "{second:?}");
+    let after = stored(flaky.as_ref());
+    assert_eq!(
+        (after.access_token.as_str(), after.refresh_token.as_str()),
+        ("newest-access", "newest-refresh")
+    );
+    assert!(first.is_ok(), "{first:?}");
+
+    // Or saved the next time it is used.
+    let kept = keeper(&flaky, Some(saved("good-access", "good-refresh")))
+        .await
+        .unwrap();
+    flaky.fail_next_set.store(true, Ordering::SeqCst);
+    kept.refresh_now().await.unwrap();
+    assert_eq!(stored(flaky.as_ref()).refresh_token, "good-refresh");
+    assert_eq!(
+        kept.token().await.unwrap().access_token.secret(),
+        "fresh-access"
+    );
+    assert_eq!(stored(flaky.as_ref()).refresh_token, "fresh-refresh");
 
     // A refresh Twitch refuses means signing in again; nothing secret is said.
     let err = keeper(&secrets, Some(saved("expired-access", "revoked-refresh")))
