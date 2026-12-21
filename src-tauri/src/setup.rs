@@ -146,13 +146,15 @@ pub async fn sign_in(
         err.to_string()
     })?;
     // The bot stops before its sign-in changes, so it never runs on the
-    // replaced one. Held from here, so it can't start again meanwhile, and
-    // the profile can't switch.
+    // replaced one; a refused sign-in changes nothing and leaves it running.
+    // Held from here, so it can't start again meanwhile, and the profile
+    // can't switch.
     let mut bot = state.bot.0.lock().await;
+    check_sign_in(secrets, profile, account, &token)?;
     if *lock(&state.profile) == profile {
         stop_in(&app, &mut bot).await;
     }
-    let signed_in = keep_sign_in(secrets, profile, account, token)?;
+    let signed_in = save_sign_in(secrets, profile, account, token)?;
     drop(bot);
     refresh_setup(&app);
     Ok(signed_in)
@@ -185,12 +187,13 @@ pub async fn sign_out(
 
 /// Saves a finished sign-in, unless the same Twitch user is already signed in
 /// as the other account.
-fn keep_sign_in(
+/// Refuses `token` when it is the account already signed in as the other one.
+fn check_sign_in(
     secrets: &dyn SecretStore,
     profile: Profile,
     account: Account,
-    token: SavedToken,
-) -> Result<SignedInDto, String> {
+    token: &SavedToken,
+) -> Result<(), String> {
     let other = tolerate_damage(
         load_token(secrets, profile, account.other()),
         account.other().label(),
@@ -202,7 +205,15 @@ fn keep_sign_in(
             "refused the same account twice"
         );
         err.to_string()
-    })?;
+    })
+}
+
+fn save_sign_in(
+    secrets: &dyn SecretStore,
+    profile: Profile,
+    account: Account,
+    token: SavedToken,
+) -> Result<SignedInDto, String> {
     save_token(secrets, profile, account, &token).map_err(|err| {
         tracing::error!(account = account.label(), %err, "could not save the sign-in");
         format!("couldn't save the sign-in: {err}")
@@ -245,6 +256,17 @@ mod tests {
     use sermocino_core::twitch::account::{SavedToken, save_token};
 
     use super::*;
+
+    /// A sign-in as `sign_in` keeps it: checked, then saved.
+    fn keep_sign_in(
+        secrets: &dyn SecretStore,
+        profile: Profile,
+        account: Account,
+        token: SavedToken,
+    ) -> Result<SignedInDto, String> {
+        check_sign_in(secrets, profile, account, &token)?;
+        save_sign_in(secrets, profile, account, token)
+    }
 
     fn token(login: &str) -> SavedToken {
         SavedToken {
