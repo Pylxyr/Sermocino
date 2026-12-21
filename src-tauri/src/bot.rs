@@ -101,7 +101,7 @@ pub async fn stop_in(app: &AppHandle, slot: &mut Option<Running>) {
 ///
 /// A Start or Stop in progress is waited for first. That is safe here because
 /// no holder of the slot waits for this thread: the window event and the tray
-/// update a holder may send are queued to it, never awaited.
+/// update a holder may send are queued to it, never awaited (see `publish`).
 pub fn stop_on_exit(app: &AppHandle) {
     let Some(state) = app.try_state::<AppState>() else {
         return;
@@ -139,8 +139,18 @@ fn forward(app: AppHandle, bot: &Bot) -> JoinHandle<()> {
     })
 }
 
+/// Tells the window and the tray. Both are updated on the main thread, in
+/// the order of the changes, and never waited for: a holder of the slot may
+/// call this while the main thread waits for the slot in [`stop_on_exit`].
 fn publish(app: &AppHandle, state: &BotState) {
-    if let Err(err) = app.emit(BOT_STATE_EVENT, state) {
+    let handle = app.clone();
+    let event = state.clone();
+    let queued = app.run_on_main_thread(move || {
+        if let Err(err) = handle.emit(BOT_STATE_EVENT, event) {
+            tracing::warn!(%err, "could not tell the window about the bot");
+        }
+    });
+    if let Err(err) = queued {
         tracing::warn!(%err, "could not tell the window about the bot");
     }
     tray::set_bot(app, state);
