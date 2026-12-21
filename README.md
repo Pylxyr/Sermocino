@@ -24,6 +24,8 @@ Sermocino is in early development. There is no download yet; an installer will c
 
 | What | Where |
 | --- | --- |
-| Database | `%APPDATA%\Sermocino\sermocino.db` |
+| Database (Real profile) | `%APPDATA%\Sermocino\sermocino.db` |
+| Database (Test profile) | `%APPDATA%\Sermocino\sermocino-test.db` |
+| Databases moved aside by **Fresh database** | `%APPDATA%\Sermocino\backups\`, named after the database with the date and time added, for example `sermocino-set-aside-20261220-101500.db` |
 | Logs (one file a day, 14 days kept) | `%LOCALAPPDATA%\Sermocino\logs\` |
 | Twitch sign-ins | Windows Credential Manager, entries ending in `.Sermocino` |
