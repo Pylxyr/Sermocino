@@ -66,16 +66,25 @@ impl BotState {
 }
 
 /// Turns the session's events into states and answers chat. `names` are the
-/// channel's and the bot's logins. Ends when `events` closes.
+/// channel's and the bot's logins. Ends when `events` closes or `cancel`
+/// fires, even in the middle of a reply.
 pub async fn run_bot(
     mut events: mpsc::Receiver<SessionEvent>,
     chat: &impl ChatSender,
     names: (String, String),
     bot_user_id: &str,
     state: watch::Sender<BotState>,
+    cancel: CancellationToken,
 ) {
     let (channel, bot) = names;
-    while let Some(event) = events.recv().await {
+    loop {
+        let event = tokio::select! {
+            () = cancel.cancelled() => return,
+            event = events.recv() => match event {
+                Some(event) => event,
+                None => return,
+            },
+        };
         match event {
             SessionEvent::Connected => {
                 tracing::info!(channel, bot, "the bot is reading chat");
@@ -97,7 +106,12 @@ pub async fn run_bot(
                 let Some(reply) = ping::reply_for(&line, bot_user_id) else {
                     continue;
                 };
-                match chat.say(reply).await {
+                // A reply stuck on a dropped connection would hold up Stop.
+                let said = tokio::select! {
+                    () = cancel.cancelled() => return,
+                    said = chat.say(reply) => said,
+                };
+                match said {
                     Ok(()) => tracing::info!(
                         message_id = line.message_id,
                         chatter = line.chatter_login,
@@ -461,6 +475,7 @@ async fn serve<T: Subscriber + ChatSender>(
     cancel: CancellationToken,
 ) -> Result<(), Failure> {
     let (events, received) = mpsc::channel(EVENTS_WAITING);
+    let bot_cancel = cancel.clone();
     // Owns `events`, so `run_bot` ends once the session does.
     let session = async move {
         let mut refreshed = false;
@@ -498,7 +513,14 @@ async fn serve<T: Subscriber + ChatSender>(
     };
     let (ended, ()) = tokio::join!(
         session,
-        run_bot(received, twitch, names, bot_user_id, state.clone())
+        run_bot(
+            received,
+            twitch,
+            names,
+            bot_user_id,
+            state.clone(),
+            bot_cancel
+        )
     );
     ended
 }
